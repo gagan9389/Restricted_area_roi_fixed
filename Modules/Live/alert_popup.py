@@ -11,16 +11,17 @@ from PyQt5.QtWidgets import (
     QGraphicsDropShadowEffect, QSizePolicy
 )
 
-# Visual card specifications matching the reference HUD layout
-CARD_WIDTH = 340
-CARD_HEIGHT = 66
-STEP_Y = 50       # Vertical cascade offset per subsequent card (~50-52px matching HUD image)
-STEP_X = 12       # Horizontal step indent per card for the 3D stepped deck effect
-THUMB_WIDTH = 66
-THUMB_HEIGHT = 52
+# Visual card specifications matching compact non-overlapping HUD layout
+CARD_WIDTH = 265
+CARD_HEIGHT = 56
+GAP_Y = 2
+STEP_Y = CARD_HEIGHT + GAP_Y  # Vertical step per subsequent card (tight gap, no overlap)
+STEP_X = 0                    # Horizontal step (0 = clean vertical alignment)
+THUMB_WIDTH = 54
+THUMB_HEIGHT = 44
 
 
-def create_warning_icon(size=22):
+def create_warning_icon(size=14):
     """
     Renders a crisp, antialiased red alert triangle with a white exclamation
     mark inside, matching the visual HUD reference.
@@ -32,12 +33,12 @@ def create_warning_icon(size=22):
 
     # Red warning triangle
     path = QPainterPath()
-    path.moveTo(size / 2.0, 2.0)
-    path.lineTo(size - 2.0, size - 2.0)
-    path.lineTo(2.0, size - 2.0)
+    path.moveTo(size / 2.0, 1.0)
+    path.lineTo(size - 1.0, size - 1.0)
+    path.lineTo(1.0, size - 1.0)
     path.closeSubpath()
 
-    painter.setPen(QPen(QColor(255, 60, 60), 1.2))
+    painter.setPen(QPen(QColor(255, 60, 60), 1.0))
     painter.setBrush(QBrush(QColor(225, 28, 42)))
     painter.drawPath(path)
 
@@ -46,16 +47,16 @@ def create_warning_icon(size=22):
     painter.setBrush(QBrush(Qt.white))
 
     # Upper vertical bar
-    stem_w = max(2.0, size * 0.12)
-    stem_h = size * 0.36
+    stem_w = max(1.5, size * 0.12)
+    stem_h = size * 0.35
     stem_x = (size - stem_w) / 2.0
-    stem_y = size * 0.34
-    painter.drawRoundedRect(QRectF(stem_x, stem_y, stem_w, stem_h), 1.0, 1.0)
+    stem_y = size * 0.30
+    painter.drawRoundedRect(QRectF(stem_x, stem_y, stem_w, stem_h), 0.7, 0.7)
 
     # Lower dot
-    dot_size = max(2.0, size * 0.12)
+    dot_size = max(1.5, size * 0.12)
     dot_x = (size - dot_size) / 2.0
-    dot_y = size * 0.76
+    dot_y = size * 0.72
     painter.drawEllipse(QRectF(dot_x, dot_y, dot_size, dot_size))
 
     painter.end()
@@ -147,17 +148,17 @@ class AlertPopupCard(QFrame):
 
     def _init_ui(self):
         main_layout = QHBoxLayout(self)
-        main_layout.setContentsMargins(6, 4, 8, 4)
+        main_layout.setContentsMargins(6, 4, 6, 4)
         main_layout.setSpacing(6)
 
         # 1. Left vertical red accent bar
         self.indicator_bar = QFrame(self)
-        self.indicator_bar.setFixedWidth(4)
+        self.indicator_bar.setFixedWidth(3)
         self.indicator_bar.setFixedHeight(THUMB_HEIGHT)
-        self.indicator_bar.setStyleSheet("background-color: #FF2B44; border-radius: 2px;")
+        self.indicator_bar.setStyleSheet("background-color: #FF2B44; border-radius: 1px;")
         main_layout.addWidget(self.indicator_bar)
 
-        # 2. Large, clear thumbnail crop of detected target
+        # 2. Thumbnail crop of detected target
         crop_img = self.alert_data.get("crop")
         self.thumb_label = QLabel(self)
         self.thumb_label.setFixedSize(THUMB_WIDTH, THUMB_HEIGHT)
@@ -165,25 +166,17 @@ class AlertPopupCard(QFrame):
         self.thumb_label.setStyleSheet("""
             QLabel {
                 border: 1px solid rgba(255, 255, 255, 0.28);
-                border-radius: 6px;
+                border-radius: 4px;
                 background-color: #0b0f19;
             }
         """)
         self.thumb_label.setAlignment(Qt.AlignCenter)
         main_layout.addWidget(self.thumb_label)
 
-        # 3. Red warning alert triangle icon
-        self.icon_label = QLabel(self)
-        self.icon_label.setFixedSize(22, 22)
-        self.icon_label.setPixmap(create_warning_icon(22))
-        self.icon_label.setStyleSheet("background: transparent; border: none;")
-        self.icon_label.setAlignment(Qt.AlignCenter)
-        main_layout.addWidget(self.icon_label)
-
-        # 4. Text column (Title, Zone, Confidence)
-        text_layout = QVBoxLayout()
-        text_layout.setContentsMargins(0, 1, 0, 1)
-        text_layout.setSpacing(1)
+        # 3. Middle content (Title, Zone with warning icon, Confidence)
+        mid_layout = QVBoxLayout()
+        mid_layout.setContentsMargins(0, 0, 0, 0)
+        mid_layout.setSpacing(1)
 
         raw_cls = self.alert_data.get("class_name", "Object")
         display_title = self.alert_data.get("title", f"{raw_cls} Detected")
@@ -192,12 +185,23 @@ class AlertPopupCard(QFrame):
             QLabel {
                 color: #FFFFFF;
                 font-family: "Segoe UI", Arial, sans-serif;
-                font-size: 12px;
+                font-size: 11px;
                 font-weight: 700;
                 background: transparent;
                 border: none;
             }
         """)
+
+        # Zone row with warning icon
+        zone_row = QHBoxLayout()
+        zone_row.setContentsMargins(0, 0, 0, 0)
+        zone_row.setSpacing(4)
+
+        self.icon_label = QLabel(self)
+        self.icon_label.setFixedSize(14, 14)
+        self.icon_label.setPixmap(create_warning_icon(14))
+        self.icon_label.setStyleSheet("background: transparent; border: none;")
+        self.icon_label.setAlignment(Qt.AlignCenter)
 
         zone_name = self.alert_data.get("zone", "Restricted Area")
         if zone_name.isupper():
@@ -207,11 +211,14 @@ class AlertPopupCard(QFrame):
             QLabel {
                 color: #CBD5E1;
                 font-family: "Segoe UI", Arial, sans-serif;
-                font-size: 10px;
+                font-size: 9px;
                 background: transparent;
                 border: none;
             }
         """)
+        zone_row.addWidget(self.icon_label)
+        zone_row.addWidget(self.zone_label)
+        zone_row.addStretch()
 
         conf_val = self.alert_data.get("conf", 0.92)
         try:
@@ -223,27 +230,27 @@ class AlertPopupCard(QFrame):
             QLabel {
                 color: #FF3344;
                 font-family: "Segoe UI", Arial, sans-serif;
-                font-size: 11px;
+                font-size: 10px;
                 font-weight: 700;
                 background: transparent;
                 border: none;
             }
         """)
 
-        text_layout.addWidget(self.title_label)
-        text_layout.addWidget(self.zone_label)
-        text_layout.addWidget(self.conf_label)
-        main_layout.addLayout(text_layout)
+        mid_layout.addWidget(self.title_label)
+        mid_layout.addLayout(zone_row)
+        mid_layout.addWidget(self.conf_label)
+        main_layout.addLayout(mid_layout)
         main_layout.addStretch()
 
-        # 5. Right column (Timestamp & Close button ✕)
+        # 4. Right column (Timestamp & Close button ✕)
         right_layout = QVBoxLayout()
-        right_layout.setContentsMargins(0, 2, 0, 0)
+        right_layout.setContentsMargins(0, 1, 0, 0)
         right_layout.setSpacing(0)
 
         top_right_layout = QHBoxLayout()
         top_right_layout.setContentsMargins(0, 0, 0, 0)
-        top_right_layout.setSpacing(5)
+        top_right_layout.setSpacing(4)
 
         t_str = self.alert_data.get("time") or datetime.now().strftime("%H:%M:%S")
         self.time_label = QLabel(t_str, self)
@@ -251,21 +258,21 @@ class AlertPopupCard(QFrame):
             QLabel {
                 color: #8892B0;
                 font-family: "Segoe UI", Arial, sans-serif;
-                font-size: 10px;
+                font-size: 9px;
                 background: transparent;
                 border: none;
             }
         """)
 
         self.close_btn = QPushButton("✕", self)
-        self.close_btn.setFixedSize(16, 16)
+        self.close_btn.setFixedSize(14, 14)
         self.close_btn.setCursor(Qt.PointingHandCursor)
         self.close_btn.setStyleSheet("""
             QPushButton {
                 color: #8892B0;
                 background: transparent;
                 border: none;
-                font-size: 11px;
+                font-size: 10px;
                 font-weight: bold;
                 padding: 0px;
             }
@@ -284,32 +291,26 @@ class AlertPopupCard(QFrame):
 
     def set_active_highlight(self, active=True):
         """
-        Gives the newest front-most alert card a bright neon red outline with glowing shadow,
-        matching the front card in the screenshot.
+        Gives the newest alert card a bright red highlight outline,
+        matching the visual alert HUD style.
         """
         self.is_newest = active
         if active:
             self.setStyleSheet("""
                 QFrame#AlertCard {
                     background-color: rgba(12, 17, 28, 0.95);
-                    border: 2px solid #FF2238;
-                    border-radius: 8px;
+                    border: 1.5px solid #FF2238;
+                    border-radius: 6px;
                 }
             """)
-            shadow = QGraphicsDropShadowEffect(self)
-            shadow.setBlurRadius(20)
-            shadow.setColor(QColor(255, 34, 56, 220))
-            shadow.setOffset(0, 0)
-            self.setGraphicsEffect(shadow)
         else:
             self.setStyleSheet("""
                 QFrame#AlertCard {
-                    background-color: rgba(12, 17, 28, 0.88);
-                    border: 1px solid rgba(255, 55, 75, 0.45);
-                    border-radius: 8px;
+                    background-color: rgba(12, 17, 28, 0.90);
+                    border: 1px solid rgba(255, 55, 75, 0.50);
+                    border-radius: 6px;
                 }
             """)
-            self.setGraphicsEffect(None)
 
     def dismiss(self):
         """Closes and deletes this card immediately."""
@@ -363,30 +364,23 @@ class AlertPopupContainer(QWidget):
 
     def _relayout_cards(self):
         """
-        Positions cards in an overlapping cascade ('overriding one popup to another'),
-        matching the reference HUD image:
-        - Right edges align flush on the right.
-        - Left edges step outward (oldest indented, newest furthest left).
-        - Vertical cascade with 50px step so each card overlays the bottom of the card above it.
-        - Front/newest card raised to the top with full neon red glow.
+        Positions cards vertically one below the other without any overlapping:
+        - Each card is shown fully below the previous card with a clean separation gap.
+        - All cards share the compact CARD_WIDTH, cleanly pinned to the top-right.
+        - Front/newest card highlighted.
         """
         if not self.active_cards:
             self.hide()
             return
 
         n = len(self.active_cards)
-        total_h = CARD_HEIGHT + (n - 1) * STEP_Y
+        total_h = n * CARD_HEIGHT + max(0, n - 1) * GAP_Y
         self.setFixedSize(CARD_WIDTH, total_h)
 
         for i, card in enumerate(self.active_cards):
-            offset_from_bottom = (n - 1) - i
-            x_pos = offset_from_bottom * STEP_X
-            y_pos = i * STEP_Y
-            card_w = CARD_WIDTH - x_pos
-
-            card.setGeometry(x_pos, y_pos, card_w, CARD_HEIGHT)
+            y_pos = i * (CARD_HEIGHT + GAP_Y)
+            card.setGeometry(0, y_pos, CARD_WIDTH, CARD_HEIGHT)
             card.show()
-            # Raise newer cards to the front so they overlap previous cards cleanly
             card.raise_()
 
         self.show()

@@ -103,7 +103,7 @@ class DrawLinesUI(QWidget):
         # Resolve which existing ROIs are visible in THIS base_frame for visual guide display
         existing_visible = []
         if running_cam is not None and hasattr(running_cam, "get_visible_rois"):
-            existing_visible = running_cam.get_visible_rois()
+            existing_visible = running_cam.get_visible_rois(frame=base_frame)
         elif existing_entries:
             tmp_tracker = MultiPTZROITracker(camera_name=currentCamera)
             tmp_tracker.set_rois(existing_entries, save_to_disk=False)
@@ -119,6 +119,11 @@ class DrawLinesUI(QWidget):
                         "poly": np.asarray(entry["points"], dtype=np.int32).reshape(-1, 2),
                     })
 
+        h_frame, w_frame = base_frame.shape[:2]
+        ui_scale = max(1.0, w_frame / 1280.0)
+        bar_h = int(round(48 * ui_scale))
+        snap_dist = max(20, int(round(18 * ui_scale)))
+
         # Drawing state
         # modes: "TRIPWIRE", "ZONE"
         state = {
@@ -128,61 +133,126 @@ class DrawLinesUI(QWidget):
             "new_tripwires": [],
             "new_zones": [],
             "cleared_existing": False,
+            "save_requested": False,
+            "cancelled": False,
         }
+
+        def _btn_rects(w_disp):
+            pad = int(round(8 * ui_scale))
+            bw_sm = int(round(92 * ui_scale))
+            bw_md = int(round(118 * ui_scale))
+            bw_lg = int(round(145 * ui_scale))
+            y1, y2 = int(round(7 * ui_scale)), bar_h - int(round(7 * ui_scale))
+            x = w_disp - pad
+            cancel_rect = (x - bw_sm, y1, x, y2)
+            x -= bw_sm + pad
+            save_rect = (x - bw_md, y1, x, y2)
+            x -= bw_md + pad
+            reset_rect = (x - bw_sm, y1, x, y2)
+            x -= bw_sm + pad
+            add_rect = (x - bw_md, y1, x, y2)
+            x -= bw_md + pad
+            mode_rect = (x - bw_lg, y1, x, y2)
+            return mode_rect, add_rect, reset_rect, save_rect, cancel_rect
+
+        def _in_rect(x, y, rect):
+            return rect[0] <= x <= rect[2] and rect[1] <= y <= rect[3]
+
+        def _commit_current():
+            pts = state["current_pts"]
+            if state["mode"] == "ZONE" and len(pts) >= 3:
+                state["new_zones"].append({
+                    "label": "RESTRICTED AREA",
+                    "points": np.array(pts.copy(), dtype=np.int32),
+                    "raw_points": pts.copy(),
+                })
+                pts.clear()
+                return True
+            elif state["mode"] == "TRIPWIRE" and len(pts) >= 2:
+                state["new_tripwires"].append(pts.copy())
+                pts.clear()
+                return True
+            return False
 
         def mouse_callback(event, x, y, flags, param):
             state["mouse_pos"] = (x, y)
 
             if event == cv2.EVENT_LBUTTONDOWN:
+                if y < bar_h:
+                    mode_rect, add_rect, reset_rect, save_rect, cancel_rect = _btn_rects(w_frame)
+                    if _in_rect(x, y, cancel_rect):
+                        state["cancelled"] = True
+                    elif _in_rect(x, y, save_rect):
+                        _commit_current()
+                        if state["cleared_existing"] or state["new_zones"] or state["new_tripwires"]:
+                            state["save_requested"] = True
+                        else:
+                            state["cancelled"] = True
+                    elif _in_rect(x, y, reset_rect):
+                        state["new_tripwires"].clear()
+                        state["new_zones"].clear()
+                        state["current_pts"].clear()
+                        state["cleared_existing"] = True
+                    elif _in_rect(x, y, add_rect):
+                        _commit_current()
+                    elif _in_rect(x, y, mode_rect):
+                        _commit_current()
+                        state["current_pts"].clear()
+                        state["mode"] = "TRIPWIRE" if state["mode"] == "ZONE" else "ZONE"
+                    return
+
                 if state["mode"] == "TRIPWIRE":
                     state["current_pts"].append([x, y])
                     if len(state["current_pts"]) == 2:
                         state["new_tripwires"].append(state["current_pts"].copy())
                         state["current_pts"].clear()
                 elif state["mode"] == "ZONE":
-                    # Automatically close polygon loop if clicking near the starting vertex!
+                    # Automatically close polygon loop if clicking near the starting vertex
                     if len(state["current_pts"]) >= 3:
                         p_start = state["current_pts"][0]
                         dist = np.hypot(x - p_start[0], y - p_start[1])
-                        if dist < 22:
-                            state["new_zones"].append({
-                                "label": "RESTRICTED AREA",
-                                "points": np.array(state["current_pts"].copy(), dtype=np.int32),
-                                "raw_points": state["current_pts"].copy()
-                            })
-                            state["current_pts"].clear()
+                        if dist < snap_dist:
+                            _commit_current()
+                            return
+                    # Skip near-duplicate vertex from rapid double-click on the last point
+                    if state["current_pts"]:
+                        p_last = state["current_pts"][-1]
+                        if np.hypot(x - p_last[0], y - p_last[1]) < 4:
                             return
                     state["current_pts"].append([x, y])
 
-            elif event == cv2.EVENT_RBUTTONDOWN:
-                if state["mode"] == "ZONE" and len(state["current_pts"]) >= 3:
-                    state["new_zones"].append({
-                        "label": "RESTRICTED AREA",
-                        "points": np.array(state["current_pts"].copy(), dtype=np.int32),
-                        "raw_points": state["current_pts"].copy()
-                    })
-                    state["current_pts"].clear()
-                elif state["mode"] == "TRIPWIRE" and len(state["current_pts"]) >= 2:
-                    state["new_tripwires"].append(state["current_pts"].copy())
-                    state["current_pts"].clear()
+            elif event == cv2.EVENT_LBUTTONDBLCLK:
+                if y >= bar_h:
+                    _commit_current()
 
-        mode_name = "Restriction Area" if state["mode"] == "ZONE" else "Virtual Tripwire"
-        window_name = f"ROI Setup - {currentCamera} ({mode_name})"
-        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+            elif event == cv2.EVENT_RBUTTONDOWN:
+                if not _commit_current():
+                    if state["current_pts"]:
+                        state["current_pts"].pop()
+                    elif state["mode"] == "ZONE" and state["new_zones"]:
+                        state["new_zones"].pop()
+                    elif state["mode"] == "TRIPWIRE" and state["new_tripwires"]:
+                        state["new_tripwires"].pop()
+
+        window_name = f"ROI Setup - {currentCamera} (Multi-ROI Editor)"
+        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO)
+        try:
+            desktop = QApplication.desktop()
+            max_w = int(desktop.width() * 0.86)
+            max_h = int(desktop.height() * 0.82)
+            fit_scale = min(max_w / float(w_frame), max_h / float(h_frame), 1.0)
+            cv2.resizeWindow(window_name, max(640, int(w_frame * fit_scale)), max(400, int(h_frame * fit_scale)))
+        except Exception:
+            pass
         cv2.setMouseCallback(window_name, mouse_callback)
 
-        print(f"\n--- ROI Setup for [{currentCamera}] - Mode: {mode_name} ---")
-        if state["mode"] == "ZONE":
-            print("• Left-click to add polygon vertices around the danger area.")
-            print("• Click near the first vertex, Right-click, or press Enter to close the loop!")
-        else:
-            print("• Left-click 2 points to draw the virtual tripwire crossing line.")
-        print("• [C] Clear current points | [U/Z] Undo | [R] Reset camera ROIs | [S] or [ESC] Save & Exit | [Q] Cancel\n")
+        print(f"\n--- Multi-ROI Setup for [{currentCamera}] (Saved ROIs: {len(existing_entries)}) ---")
+        print("• Click to place vertices; click start point / Double-Click / Right-Click / [N] to finish & add next ROI.")
+        print("• [1/T] Tripwire | [2/P] Zone | [C] Clear current | [U/Z/Backspace] Undo | [R] Reset All | [ENTER/S] Save | [ESC/Q] Cancel\n")
 
-        cancelled = False
-        while True:
+        while not state["save_requested"] and not state["cancelled"]:
             if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
-                cancelled = True
+                state["cancelled"] = True
                 break
 
             display_frame = base_frame.copy()
@@ -197,13 +267,13 @@ class DrawLinesUI(QWidget):
                     if ex_kind == "tripwire":
                         draw_virtual_tripwire(display_frame, ex_pts.tolist())
                     else:
-                        draw_restricted_danger_zone(display_frame, ex_pts, label=ex.get("label", "RESTRICTED AREA"))
+                        draw_restricted_danger_zone(display_frame, ex_pts, label=ex.get("name", ex.get("label", "RESTRICTED AREA")))
 
-            # 2. Render newly completed Danger Zones (with translucent red fill & reference HUD badge)
-            for z in state["new_zones"]:
-                draw_restricted_danger_zone(display_frame, z["points"], label=z.get("label", "RESTRICTED AREA"))
+            # 2. Render newly completed Danger Zones in this session
+            for z_idx, z in enumerate(state["new_zones"], start=1):
+                draw_restricted_danger_zone(display_frame, z["points"], label=f"NEW ZONE #{z_idx}")
 
-            # 3. Render newly completed Tripwires (clean lines without label box)
+            # 3. Render newly completed Tripwires in this session
             for tw in state["new_tripwires"]:
                 draw_virtual_tripwire(display_frame, tw)
 
@@ -214,43 +284,108 @@ class DrawLinesUI(QWidget):
             if len(cur_pts) > 0:
                 if state["mode"] == "TRIPWIRE":
                     for idx in range(len(cur_pts) - 1):
-                        cv2.line(display_frame, tuple(cur_pts[idx]), tuple(cur_pts[idx + 1]), (0, 215, 255), 1, cv2.LINE_AA)
-                    cv2.line(display_frame, tuple(cur_pts[-1]), m_pos, (0, 255, 255), 1, cv2.LINE_AA)
+                        cv2.line(display_frame, tuple(cur_pts[idx]), tuple(cur_pts[idx + 1]), (0, 215, 255), max(1, int(round(1.5 * ui_scale))), cv2.LINE_AA)
+                    if m_pos[1] >= bar_h:
+                        cv2.line(display_frame, tuple(cur_pts[-1]), m_pos, (0, 255, 255), max(1, int(round(1.5 * ui_scale))), cv2.LINE_AA)
                     for pt in cur_pts:
-                        cv2.circle(display_frame, tuple(pt), 4, (0, 215, 255), -1, cv2.LINE_AA)
-                        cv2.circle(display_frame, tuple(pt), 2, (255, 255, 255), -1, cv2.LINE_AA)
+                        cv2.circle(display_frame, tuple(pt), max(4, int(round(4 * ui_scale))), (0, 215, 255), -1, cv2.LINE_AA)
+                        cv2.circle(display_frame, tuple(pt), max(2, int(round(2 * ui_scale))), (255, 255, 255), -1, cv2.LINE_AA)
                 elif state["mode"] == "ZONE":
                     for idx in range(len(cur_pts) - 1):
-                        cv2.line(display_frame, tuple(cur_pts[idx]), tuple(cur_pts[idx + 1]), (0, 0, 255), 2, cv2.LINE_AA)
-                    cv2.line(display_frame, tuple(cur_pts[-1]), m_pos, (0, 60, 255), 1, cv2.LINE_AA)
-                    # Closing guide line from mouse to start vertex
-                    if len(cur_pts) >= 2:
-                        cv2.line(display_frame, m_pos, tuple(cur_pts[0]), (50, 50, 220), 1, cv2.LINE_AA)
-                    for pt in cur_pts:
-                        cv2.circle(display_frame, tuple(pt), 5, (0, 0, 255), -1, cv2.LINE_AA)
-                        cv2.circle(display_frame, tuple(pt), 2, (255, 255, 255), -1, cv2.LINE_AA)
+                        cv2.line(display_frame, tuple(cur_pts[idx]), tuple(cur_pts[idx + 1]), (0, 0, 255), max(2, int(round(2 * ui_scale))), cv2.LINE_AA)
+                    if m_pos[1] >= bar_h:
+                        cv2.line(display_frame, tuple(cur_pts[-1]), m_pos, (0, 60, 255), max(1, int(round(1.5 * ui_scale))), cv2.LINE_AA)
+                        if len(cur_pts) >= 2:
+                            cv2.line(display_frame, m_pos, tuple(cur_pts[0]), (50, 50, 220), 1, cv2.LINE_AA)
+                    for idx_p, pt in enumerate(cur_pts):
+                        r_outer = max(6, int(round((7 if idx_p == 0 else 5) * ui_scale)))
+                        r_inner = max(2, int(round(2 * ui_scale)))
+                        c_outer = (0, 165, 255) if idx_p == 0 else (0, 0, 255)
+                        cv2.circle(display_frame, tuple(pt), r_outer, c_outer, -1, cv2.LINE_AA)
+                        cv2.circle(display_frame, tuple(pt), r_inner, (255, 255, 255), -1, cv2.LINE_AA)
+                    if len(cur_pts) >= 3 and m_pos[1] >= bar_h:
+                        dist = np.hypot(m_pos[0] - cur_pts[0][0], m_pos[1] - cur_pts[0][1])
+                        if dist < snap_dist:
+                            cv2.circle(display_frame, tuple(cur_pts[0]), max(12, int(round(14 * ui_scale))), (0, 255, 255), 2, cv2.LINE_AA)
+                            cv2.putText(
+                                display_frame,
+                                "Click to Close ROI",
+                                (cur_pts[0][0] + int(round(14 * ui_scale)), cur_pts[0][1] + int(round(18 * ui_scale))),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.55 * ui_scale,
+                                (0, 255, 255),
+                                max(1, int(round(1.5 * ui_scale))),
+                                cv2.LINE_AA,
+                            )
+
+            # 5. Top HUD toolbar
+            overlay = display_frame.copy()
+            cv2.rectangle(overlay, (0, 0), (w_frame, bar_h), (22, 22, 22), -1)
+            cv2.addWeighted(overlay, 0.84, display_frame, 0.16, 0, display_frame)
+
+            saved_cnt = 0 if state["cleared_existing"] else len(existing_entries)
+            new_cnt = len(state["new_zones"]) + len(state["new_tripwires"])
+            can_add = (state["mode"] == "ZONE" and len(cur_pts) >= 3) or (state["mode"] == "TRIPWIRE" and len(cur_pts) >= 2)
+            total_ready = saved_cnt + new_cnt + (1 if can_add else 0)
+            status_txt = (
+                f"Saved:{saved_cnt} New:{new_cnt} Pts:{len(cur_pts)} | "
+                f"DblClick/N:+ROI | U:Undo | ENTER/S:Save | ESC:Cancel"
+            )
+            cv2.putText(
+                display_frame,
+                status_txt,
+                (int(round(10 * ui_scale)), int(round(30 * ui_scale))),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48 * ui_scale,
+                (0, 255, 255),
+                max(1, int(round(ui_scale))),
+                cv2.LINE_AA,
+            )
+
+            mode_rect, add_rect, reset_rect, save_rect, cancel_rect = _btn_rects(w_frame)
+            mode_label = f"Mode: {state['mode']}"
+            buttons = [
+                (mode_rect, (150, 100, 30), (200, 220, 255), mode_label),
+                (add_rect, (180, 130, 30) if can_add else (65, 65, 65), (200, 200, 200), "+ Add ROI"),
+                (reset_rect, (40, 60, 175), (200, 200, 255), "Reset All"),
+                (save_rect, (40, 150, 40) if (state["cleared_existing"] or new_cnt > 0 or can_add) else (65, 65, 65), (220, 255, 220), f"Save ({total_ready})"),
+                (cancel_rect, (75, 75, 75), (220, 220, 220), "Cancel"),
+            ]
+            btn_font = 0.45 * ui_scale
+            btn_thick = max(1, int(round(ui_scale)))
+            for rect, bg, border, label in buttons:
+                cv2.rectangle(display_frame, (rect[0], rect[1]), (rect[2], rect[3]), bg, -1)
+                cv2.rectangle(display_frame, (rect[0], rect[1]), (rect[2], rect[3]), border, 1)
+                cv2.putText(
+                    display_frame,
+                    label,
+                    (rect[0] + int(round(10 * ui_scale)), rect[1] + int(round(22 * ui_scale))),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    btn_font,
+                    (255, 255, 255),
+                    btn_thick,
+                    cv2.LINE_AA,
+                )
 
             cv2.imshow(window_name, display_frame)
 
             key = cv2.waitKey(20) & 0xFF
-            if key in (ord('q'), ord('Q')):  # Q: Cancel without saving
-                cancelled = True
+            if key in (27, ord('q'), ord('Q')):  # ESC or Q: Cancel without saving
+                state["cancelled"] = True
                 break
-            elif key == 27 or key in (ord('s'), ord('S')):  # ESC or S: Commit & Save & Exit
-                if state["mode"] == "ZONE" and len(state["current_pts"]) >= 3:
-                    state["new_zones"].append({
-                        "label": "RESTRICTED AREA",
-                        "points": np.array(state["current_pts"].copy(), dtype=np.int32),
-                        "raw_points": state["current_pts"].copy()
-                    })
-                    state["current_pts"].clear()
-                elif state["mode"] == "TRIPWIRE" and len(state["current_pts"]) >= 2:
-                    state["new_tripwires"].append(state["current_pts"].copy())
-                    state["current_pts"].clear()
+            elif key in (13, ord('s'), ord('S')):  # ENTER or S: Commit current & Save & Exit
+                _commit_current()
+                state["save_requested"] = True
                 break
+            elif key in (32, ord('n'), ord('N')):  # SPACE or N: Finish current ROI and stay to draw next ROI
+                _commit_current()
             elif key in (ord('1'), ord('t'), ord('T')):
+                _commit_current()
+                state["current_pts"].clear()
                 state["mode"] = "TRIPWIRE"
             elif key in (ord('2'), ord('p'), ord('P')):
+                _commit_current()
+                state["current_pts"].clear()
                 state["mode"] = "ZONE"
             elif key in (ord('d'), ord('D')):
                 state["cleared_existing"] = True
@@ -277,26 +412,13 @@ class DrawLinesUI(QWidget):
                 state["current_pts"].clear()
                 state["cleared_existing"] = True
                 print(f"All ROIs cleared for {currentCamera}.")
-            elif key == 13:  # Enter key
-                if state["mode"] == "ZONE" and len(state["current_pts"]) >= 3:
-                    state["new_zones"].append({
-                        "label": "RESTRICTED AREA",
-                        "points": np.array(state["current_pts"].copy(), dtype=np.int32),
-                        "raw_points": state["current_pts"].copy()
-                    })
-                    state["current_pts"].clear()
-                elif state["mode"] == "TRIPWIRE" and len(state["current_pts"]) >= 2:
-                    state["new_tripwires"].append(state["current_pts"].copy())
-                    state["current_pts"].clear()
-                else:
-                    break
 
         try:
             cv2.destroyWindow(window_name)
         except Exception:
             pass
 
-        if cancelled:
+        if state["cancelled"]:
             print(f"ROI setup cancelled for [{currentCamera}].")
             return
 
@@ -520,7 +642,7 @@ class FaceRecogApp(QtWidgets.QMainWindow):
             if self.windowState() & Qt.WindowMinimized:  # If the window is minimized
                                 self.mainWidget.hideAndShow.setStyleSheet("QPushButton"
                                                           "{"
-                                                          "background-color : #74C9FF; border: 2px; color: black; border-style: outset;"
+                                                          "background-color : #74C9FF; border:   2px; color: black; border-style: outset;"
                                                           "}"
                                                           )
             elif not self.windowState() & Qt.WindowMinimized:  # If the window is restored

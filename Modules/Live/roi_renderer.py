@@ -144,7 +144,7 @@ def draw_restricted_danger_zone(frame, zone_pts, label="RESTRICTED AREA", is_ale
 
     badge_text = label.upper()
     if is_alert:
-        badge_text = f"⚠ INTRUSION ALERT! ({alert_count})"
+        badge_text = f"INTRUSION ALERT! ({alert_count})"
 
     badge_cx = max(100, min(w - 100, anchor_x))
     badge_cy = max(22, anchor_y - 32)

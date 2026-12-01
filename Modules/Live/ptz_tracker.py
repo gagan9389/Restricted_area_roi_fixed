@@ -263,7 +263,10 @@ def next_roi_identity(existing_entries, kind="zone", label="RESTRICTED AREA"):
     prefix = "tw" if kind == "tripwire" else "zone"
     name_prefix = "Tripwire" if kind == "tripwire" else "Zone"
     num = sum(1 for e in existing_entries if e.get("kind", "zone") == kind) + 1
-    while f"{prefix}_{num}" in used_ids or any(n.startswith(f"{name_prefix} {num}") for n in used_names):
+    while f"{prefix}_{num}" in used_ids or any(
+        n == f"{name_prefix} {num}" or n.startswith(f"{name_prefix} {num} (")
+        for n in used_names
+    ):
         num += 1
     rid = f"{prefix}_{num}"
     rname = f"{name_prefix} {num}" if kind == "tripwire" else f"{name_prefix} {num} ({label})"
@@ -1162,6 +1165,11 @@ class MultiPTZROITracker:
                                 self._anchors[rk] = anchor
 
             self._rois = new_rois
+            for r in self._rois:
+                rk = r["ref_key"]
+                if rk in frame_by_ref_key and frame_by_ref_key[rk] is not None and rk in self._anchors:
+                    r["current_corners"] = r["ref_corners"].copy()
+                    r["is_visible"] = True
 
             if save_to_disk:
                 for rk in frame_by_ref_key:
@@ -1250,12 +1258,13 @@ class MultiPTZROITracker:
                 return sift_cache[0]
 
             # Round-robin SIFT search budget across hidden anchors so many views stay fast
+            # without phase-lock skipping when multiple hidden views exist.
             hidden_keys = [k for k, a in self._anchors.items() if not a.is_visible]
             sift_search_key = hidden_keys[self._frame_idx % len(hidden_keys)] if hidden_keys else None
 
             anchor_transforms = {}
             for rk, anchor in self._anchors.items():
-                allow_sift = (rk == sift_search_key) and (anchor.consecutive_lost % 3 == 0)
+                allow_sift = (rk == sift_search_key) and (len(hidden_keys) > 1 or anchor.consecutive_lost % 3 == 0)
                 _, H_full, _ = anchor.match_frame(
                     curr_gray, curr_scale, self._prev_gray, self.min_inliers,
                     get_orb, get_sift, allow_sift_search=allow_sift

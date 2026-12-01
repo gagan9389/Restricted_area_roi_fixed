@@ -270,7 +270,7 @@ class Camera(QObject):
                                         "conf": 0.92,
                                         "zone": "Restricted Area",
                                         "crop": None,
-                                        "time": datetime.now().strftime("%H:%M:%S")
+                                        "time": datetime.datetime.now().strftime("%H:%M:%S")
                                     }]
                                 for a in raw_alerts:
                                     a_item = dict(a)
@@ -490,10 +490,12 @@ class Camera(QObject):
                     self.ptz_tracker.remove_roi(roi_id, delete_orphan_ref=True)
                     self.current_visible_rois = self.ptz_tracker.get_visible_rois_snapshot()
 
-    def get_visible_rois(self):
+    def get_visible_rois(self, frame=None):
         """Returns currently visible ROI polygons/tripwires for visual setup guides."""
         with self._roi_lock:
             if self.is_ptz_camera and hasattr(self, "ptz_tracker") and self.ptz_tracker is not None and self.ptz_tracker.is_active():
+                if frame is not None:
+                    return self.ptz_tracker.track(frame)
                 return self.ptz_tracker.get_visible_rois_snapshot()
             if self.current_visible_rois:
                 return list(self.current_visible_rois)

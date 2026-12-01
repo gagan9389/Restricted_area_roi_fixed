@@ -277,15 +277,36 @@ class _RepeatSampler:
             yield from iter(self.sampler)
 
 
+def is_stream_url(path):
+    """Check if the path represents a network stream or camera index rather than a filesystem file."""
+    if isinstance(path, int):
+        return True
+    if isinstance(path, str):
+        p_lower = path.lower()
+        if p_lower.startswith(("rtsp://", "rtmp://", "http://", "https://", "udp://", "tcp://", "mms://")) or path.isnumeric():
+            return True
+    return False
+
+
 class LoadImagesOCR:
     # YOLOv5 image/video dataloader, i.e. `python detect.py --source image.jpg/vid.mp4`
     def __init__(self, path, img_size=640, stride=30, auto=True, transforms=None, vid_stride=1):
-        if isinstance(path, str) and Path(path).suffix == ".txt":  # *.txt file with img/vid/dir on each line
-            path = Path(path).read_text().rsplit()
-        files = [path]
-        images = [x for x in files if x.split(".")[-1].lower() in IMG_FORMATS]
-        videos = [x for x in files if x.split(".")[-1].lower() in VID_FORMATS]
-        videos = files
+        is_stream = is_stream_url(path)
+        if is_stream:
+            files = [path]
+            images = []
+            videos = [path]
+        else:
+            if isinstance(path, str) and not path.lower().startswith(("http://", "https://")):
+                try:
+                    if Path(path).suffix.lower() == ".txt" and Path(path).is_file():
+                        path = Path(path).read_text().rsplit()
+                except Exception:
+                    pass
+            files = [path] if isinstance(path, (str, Path)) else list(path)
+            images = [x for x in files if str(x).split(".")[-1].lower() in IMG_FORMATS]
+            videos = [x for x in files if str(x).split(".")[-1].lower() in VID_FORMATS or x not in images]
+
         ni, nv = len(images), len(videos)
 
         self.img_size = img_size
@@ -318,14 +339,33 @@ class LoadImagesOCR:
 class LoadImages:
     # YOLOv5 image/video dataloader, i.e. `python detect.py --source image.jpg/vid.mp4`
     def __init__(self, path, img_size=640, stride=30, auto=True, transforms=None, vid_stride=1):
-        if isinstance(path, str) and Path(path).suffix == ".txt":  # *.txt file with img/vid/dir on each line
-            path = Path(path).read_text().rsplit()
-        p = str(Path(path).resolve()) if isinstance(path, (str, Path)) else str(path)
-        files = [path] if isinstance(path, (str, Path)) else list(path)
+        is_stream = is_stream_url(path)
+        if is_stream:
+            p = str(path)
+            files = [path]
+            images = []
+            videos = [path]
+        else:
+            if isinstance(path, str) and not path.lower().startswith(("http://", "https://")):
+                try:
+                    if Path(path).suffix.lower() == ".txt" and Path(path).is_file():
+                        path = Path(path).read_text().rsplit()
+                except Exception:
+                    pass
 
-        images = [x for x in files if x.split(".")[-1].lower() in IMG_FORMATS]
-        videos = [x for x in files if x.split(".")[-1].lower() in VID_FORMATS]
-        videos = files
+            try:
+                p = str(Path(path).resolve()) if isinstance(path, (str, Path)) else str(path)
+            except Exception:
+                p = str(path)
+
+            if isinstance(path, (str, Path)) and Path(path).is_dir():
+                files = sorted(glob.glob(f"{path}/**/*.*", recursive=True))
+            else:
+                files = [path] if isinstance(path, (str, Path)) else list(path)
+
+            images = [x for x in files if str(x).split(".")[-1].lower() in IMG_FORMATS]
+            videos = [x for x in files if str(x).split(".")[-1].lower() in VID_FORMATS or x not in images]
+
         ni, nv = len(images), len(videos)
 
         self.img_size = img_size
@@ -411,6 +451,9 @@ class LoadImages:
                     else:
                         ret_val, im0 = False, None
 
+            if im0 is None:
+                raise StopIteration
+
             self.frame += 1
             # im0 = self._cv2_rotate(im0)  # for use if cv2 autorotation is False
             s = f"video {self.count + 1}/{self.nf} ({self.frame}/{self.frames}) {path}: "
@@ -435,10 +478,15 @@ class LoadImages:
         # Create a new video capture object
         self.frame = 0
         self.count = 0
-        self.cap = cv2.VideoCapture(path)
+        p_cap = int(path) if (isinstance(path, int) or (isinstance(path, str) and path.isnumeric())) else path
+        self.cap = cv2.VideoCapture(p_cap)
         if self.cap is not None and self.cap.isOpened():
-            self.frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) / self.vid_stride)
-            self.orientation = int(self.cap.get(cv2.CAP_PROP_ORIENTATION_META))  # rotation degrees
+            frame_count = self.cap.get(cv2.CAP_PROP_FRAME_COUNT)
+            self.frames = int(frame_count / self.vid_stride) if (frame_count and not math.isnan(frame_count) and frame_count > 0) else float("inf")
+            try:
+                self.orientation = int(self.cap.get(cv2.CAP_PROP_ORIENTATION_META))  # rotation degrees
+            except Exception:
+                self.orientation = 0
         else:
             self.frames = 0
             self.orientation = 0

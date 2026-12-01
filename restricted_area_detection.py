@@ -33,6 +33,13 @@ from Modules.Live.roi_renderer import (
     DEFAULT_SOLAR_ZONE,
     DEFAULT_TRIPWIRE
 )
+from Modules.Live.ptz_tracker import (
+    MultiPTZROITracker,
+    parse_roi_entries,
+    serialize_roi_entries,
+    next_roi_identity,
+    safe_camera_key,
+)
 
 class DrawLinesUI(QWidget):
     def __init__(self, cameraConf, dbr, parent=None, initial_mode="ZONE"):
@@ -47,19 +54,23 @@ class DrawLinesUI(QWidget):
             return
 
         frame = None
+        running_cam = None
         # 1. Try to get frame from active running camera worker
         if self.cameraConf is not None and hasattr(self.cameraConf, "camerDict"):
             if currentCamera in self.cameraConf.camerDict:
                 running_cam = self.cameraConf.camerDict[currentCamera]
-                if running_cam.orgFrame is not None:
-                    frame = running_cam.orgFrame.copy()
+                raw_f = running_cam.orgFrame
+                if raw_f is not None:
+                    frame = raw_f.copy()
 
         # 2. If camera is not active or frame is None, grab a frame directly from the camera URL in DB
         if frame is None:
-            cam_data = self.dbr.select(f"SELECT camUrl FROM camera WHERE cameName = '{currentCamera}'")
+            safe_cam = str(currentCamera).replace("'", "''")
+            cam_data = self.dbr.select(f"SELECT camUrl FROM camera WHERE cameName = '{safe_cam}'")
             if cam_data and len(cam_data) > 0 and cam_data[0][0]:
                 cam_url = cam_data[0][0]
-                cap = cv2.VideoCapture(cam_url)
+                p_cap = int(cam_url) if (isinstance(cam_url, int) or (isinstance(cam_url, str) and str(cam_url).isnumeric())) else cam_url
+                cap = cv2.VideoCapture(p_cap)
                 if cap.isOpened():
                     ret, sample_frame = cap.read()
                     if ret and sample_frame is not None:
@@ -72,39 +83,41 @@ class DrawLinesUI(QWidget):
             return
 
         base_frame = frame.copy()
-        h, w = base_frame.shape[:2]
 
-        # Load existing ROIs ONLY for this specific camera from DB
+        # Load existing persisted ROI entries for this camera (keeping each ROI's original ref_key intact)
+        safe_cam = str(currentCamera).replace("'", "''")
         existing_rows = self.dbr.select(
-            f"SELECT roi_data, xy, x1y1, status FROM camera_frame_coordinates WHERE cameName = '{currentCamera}'"
+            f"SELECT xy, x1y1, roi_data, status FROM camera_frame_coordinates WHERE cameName = '{safe_cam}'"
         )
-        tripwires = []
-        zones = []
+        has_row = bool(existing_rows)
+        existing_entries = []
         if existing_rows and len(existing_rows) > 0 and existing_rows[0][3] == 1:
-            raw_roi = existing_rows[0][0]
-            if raw_roi and str(raw_roi).strip() not in ('', '""', "''", "None"):
-                try:
-                    parsed = json.loads(raw_roi)
-                except Exception:
-                    try:
-                        import ast
-                        parsed = ast.literal_eval(raw_roi)
-                    except Exception:
-                        parsed = None
-                if parsed:
-                    tripwires, zones = parse_rois(parsed)
-            # If no zones/tripwires in roi_data, check legacy xy, x1y1
-            if not tripwires and not zones and existing_rows[0][1] and existing_rows[0][2]:
-                xy_s = str(existing_rows[0][1]).strip()
-                x1y1_s = str(existing_rows[0][2]).strip()
-                if xy_s not in ('', '""', "''") and x1y1_s not in ('', '""', "''"):
-                    try:
-                        import ast
-                        p1 = list(ast.literal_eval(xy_s))
-                        p2 = list(ast.literal_eval(x1y1_s))
-                        tripwires = [[p1, p2]]
-                    except Exception:
-                        pass
+            row = existing_rows[0]
+            existing_entries = parse_roi_entries(
+                xy_val=row[0],
+                x1y1_val=row[1],
+                roi_data_val=row[2],
+                camera_name=currentCamera,
+            )
+
+        # Resolve which existing ROIs are visible in THIS base_frame for visual guide display
+        existing_visible = []
+        if running_cam is not None and hasattr(running_cam, "get_visible_rois"):
+            existing_visible = running_cam.get_visible_rois()
+        elif existing_entries:
+            tmp_tracker = MultiPTZROITracker(camera_name=currentCamera)
+            tmp_tracker.set_rois(existing_entries, save_to_disk=False)
+            if tmp_tracker.is_active():
+                existing_visible = tmp_tracker.track(base_frame)
+            else:
+                for entry in existing_entries:
+                    existing_visible.append({
+                        "id": entry.get("id"),
+                        "name": entry.get("name"),
+                        "label": entry.get("label", "RESTRICTED AREA"),
+                        "kind": entry.get("kind", "zone"),
+                        "poly": np.asarray(entry["points"], dtype=np.int32).reshape(-1, 2),
+                    })
 
         # Drawing state
         # modes: "TRIPWIRE", "ZONE"
@@ -112,8 +125,9 @@ class DrawLinesUI(QWidget):
             "mode": initial_mode,
             "current_pts": [],
             "mouse_pos": (0, 0),
-            "tripwires": tripwires,
-            "zones": zones
+            "new_tripwires": [],
+            "new_zones": [],
+            "cleared_existing": False,
         }
 
         def mouse_callback(event, x, y, flags, param):
@@ -123,7 +137,7 @@ class DrawLinesUI(QWidget):
                 if state["mode"] == "TRIPWIRE":
                     state["current_pts"].append([x, y])
                     if len(state["current_pts"]) == 2:
-                        state["tripwires"].append(state["current_pts"].copy())
+                        state["new_tripwires"].append(state["current_pts"].copy())
                         state["current_pts"].clear()
                 elif state["mode"] == "ZONE":
                     # Automatically close polygon loop if clicking near the starting vertex!
@@ -131,7 +145,7 @@ class DrawLinesUI(QWidget):
                         p_start = state["current_pts"][0]
                         dist = np.hypot(x - p_start[0], y - p_start[1])
                         if dist < 22:
-                            state["zones"].append({
+                            state["new_zones"].append({
                                 "label": "RESTRICTED AREA",
                                 "points": np.array(state["current_pts"].copy(), dtype=np.int32),
                                 "raw_points": state["current_pts"].copy()
@@ -142,14 +156,14 @@ class DrawLinesUI(QWidget):
 
             elif event == cv2.EVENT_RBUTTONDOWN:
                 if state["mode"] == "ZONE" and len(state["current_pts"]) >= 3:
-                    state["zones"].append({
+                    state["new_zones"].append({
                         "label": "RESTRICTED AREA",
                         "points": np.array(state["current_pts"].copy(), dtype=np.int32),
                         "raw_points": state["current_pts"].copy()
                     })
                     state["current_pts"].clear()
                 elif state["mode"] == "TRIPWIRE" and len(state["current_pts"]) >= 2:
-                    state["tripwires"].append(state["current_pts"].copy())
+                    state["new_tripwires"].append(state["current_pts"].copy())
                     state["current_pts"].clear()
 
         mode_name = "Restriction Area" if state["mode"] == "ZONE" else "Virtual Tripwire"
@@ -163,20 +177,37 @@ class DrawLinesUI(QWidget):
             print("• Click near the first vertex, Right-click, or press Enter to close the loop!")
         else:
             print("• Left-click 2 points to draw the virtual tripwire crossing line.")
-        print("• [C] Clear current points | [R] Reset camera ROIs | [S] or [ESC] Save & Exit\n")
+        print("• [C] Clear current points | [U/Z] Undo | [R] Reset camera ROIs | [S] or [ESC] Save & Exit | [Q] Cancel\n")
 
+        cancelled = False
         while True:
+            if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                cancelled = True
+                break
+
             display_frame = base_frame.copy()
 
-            # 1. Render all completed Danger Zones (with translucent red fill & reference HUD badge)
-            for z in state["zones"]:
+            # 1. Render existing visible ROIs as guides unless user reset all ROIs
+            if not state["cleared_existing"] and existing_visible:
+                for ex in existing_visible:
+                    ex_pts = ex.get("poly")
+                    if ex_pts is None:
+                        continue
+                    ex_kind = ex.get("kind") or ("tripwire" if len(ex_pts) == 2 else "zone")
+                    if ex_kind == "tripwire":
+                        draw_virtual_tripwire(display_frame, ex_pts.tolist())
+                    else:
+                        draw_restricted_danger_zone(display_frame, ex_pts, label=ex.get("label", "RESTRICTED AREA"))
+
+            # 2. Render newly completed Danger Zones (with translucent red fill & reference HUD badge)
+            for z in state["new_zones"]:
                 draw_restricted_danger_zone(display_frame, z["points"], label=z.get("label", "RESTRICTED AREA"))
 
-            # 2. Render all completed Tripwires (clean lines without label box)
-            for tw in state["tripwires"]:
+            # 3. Render newly completed Tripwires (clean lines without label box)
+            for tw in state["new_tripwires"]:
                 draw_virtual_tripwire(display_frame, tw)
 
-            # 3. Render current in-progress shape
+            # 4. Render current in-progress shape
             cur_pts = state["current_pts"]
             m_pos = state["mouse_pos"]
 
@@ -202,119 +233,165 @@ class DrawLinesUI(QWidget):
             cv2.imshow(window_name, display_frame)
 
             key = cv2.waitKey(20) & 0xFF
-            if key == 27 or key == ord('s') or key == ord('S'):  # ESC or S: Save & Exit
+            if key in (ord('q'), ord('Q')):  # Q: Cancel without saving
+                cancelled = True
                 break
-            elif key in (ord('1'), ord('t'), ord('T')):
-                state["mode"] = "TRIPWIRE"
-            elif key in (ord('2'), ord('p'), ord('P')):
-                state["mode"] = "ZONE"
-            elif key in (ord('d'), ord('D')):
-                state["zones"] = [{
-                    "label": DEFAULT_SOLAR_ZONE["label"],
-                    "points": np.array(DEFAULT_SOLAR_ZONE["points"], dtype=np.int32),
-                    "raw_points": DEFAULT_SOLAR_ZONE["points"]
-                }]
-                state["tripwires"] = [DEFAULT_TRIPWIRE]
-                state["current_pts"].clear()
-                print(f"Loaded template for {currentCamera}!")
-            elif key in (ord('c'), ord('C')):
-                state["current_pts"].clear()
-            elif key in (ord('r'), ord('R')):
-                state["tripwires"].clear()
-                state["zones"].clear()
-                state["current_pts"].clear()
-                print(f"All ROIs cleared for {currentCamera}.")
-            elif key == 13:  # Enter key
+            elif key == 27 or key in (ord('s'), ord('S')):  # ESC or S: Commit & Save & Exit
                 if state["mode"] == "ZONE" and len(state["current_pts"]) >= 3:
-                    state["zones"].append({
+                    state["new_zones"].append({
                         "label": "RESTRICTED AREA",
                         "points": np.array(state["current_pts"].copy(), dtype=np.int32),
                         "raw_points": state["current_pts"].copy()
                     })
                     state["current_pts"].clear()
                 elif state["mode"] == "TRIPWIRE" and len(state["current_pts"]) >= 2:
-                    state["tripwires"].append(state["current_pts"].copy())
+                    state["new_tripwires"].append(state["current_pts"].copy())
+                    state["current_pts"].clear()
+                break
+            elif key in (ord('1'), ord('t'), ord('T')):
+                state["mode"] = "TRIPWIRE"
+            elif key in (ord('2'), ord('p'), ord('P')):
+                state["mode"] = "ZONE"
+            elif key in (ord('d'), ord('D')):
+                state["cleared_existing"] = True
+                state["new_zones"] = [{
+                    "label": DEFAULT_SOLAR_ZONE["label"],
+                    "points": np.array(DEFAULT_SOLAR_ZONE["points"], dtype=np.int32),
+                    "raw_points": DEFAULT_SOLAR_ZONE["points"]
+                }]
+                state["new_tripwires"] = [DEFAULT_TRIPWIRE]
+                state["current_pts"].clear()
+                print(f"Loaded template for {currentCamera}!")
+            elif key in (ord('c'), ord('C')):
+                state["current_pts"].clear()
+            elif key in (8, ord('u'), ord('U'), ord('z'), ord('Z')):
+                if state["current_pts"]:
+                    state["current_pts"].pop()
+                elif state["mode"] == "ZONE" and state["new_zones"]:
+                    state["new_zones"].pop()
+                elif state["mode"] == "TRIPWIRE" and state["new_tripwires"]:
+                    state["new_tripwires"].pop()
+            elif key in (ord('r'), ord('R')):
+                state["new_tripwires"].clear()
+                state["new_zones"].clear()
+                state["current_pts"].clear()
+                state["cleared_existing"] = True
+                print(f"All ROIs cleared for {currentCamera}.")
+            elif key == 13:  # Enter key
+                if state["mode"] == "ZONE" and len(state["current_pts"]) >= 3:
+                    state["new_zones"].append({
+                        "label": "RESTRICTED AREA",
+                        "points": np.array(state["current_pts"].copy(), dtype=np.int32),
+                        "raw_points": state["current_pts"].copy()
+                    })
+                    state["current_pts"].clear()
+                elif state["mode"] == "TRIPWIRE" and len(state["current_pts"]) >= 2:
+                    state["new_tripwires"].append(state["current_pts"].copy())
                     state["current_pts"].clear()
                 else:
                     break
 
-        cv2.destroyWindow(window_name)
+        try:
+            cv2.destroyWindow(window_name)
+        except Exception:
+            pass
 
-        # Format zones for JSON storage
-        serializable_zones = []
-        for z in state["zones"]:
+        if cancelled:
+            print(f"ROI setup cancelled for [{currentCamera}].")
+            return
+
+        if not state["cleared_existing"] and not state["new_zones"] and not state["new_tripwires"]:
+            print(f"No ROI changes made for [{currentCamera}].")
+            return
+
+        # Merge preserved existing ROIs (retaining original PTZ ref_keys) with newly drawn ROIs
+        roi_entries = [] if state["cleared_existing"] else list(existing_entries)
+        ref_key = f"{safe_camera_key(currentCamera)}_{int(time.time() * 1000)}"
+
+        for z in state["new_zones"]:
             pts_list = z.get("raw_points")
             if pts_list is None:
                 pts_list = z["points"].tolist() if hasattr(z["points"], "tolist") else list(z["points"])
-            serializable_zones.append({
-                "label": z.get("label", "RESTRICTED AREA"),
-                "points": pts_list
+            z_label = z.get("label", "RESTRICTED AREA")
+            rid, rname = next_roi_identity(roi_entries, kind="zone", label=z_label)
+            roi_entries.append({
+                "id": rid,
+                "name": rname,
+                "label": z_label,
+                "kind": "zone",
+                "points": [[int(p[0]), int(p[1])] for p in pts_list],
+                "ref_key": ref_key,
             })
 
-        has_items = (len(state["tripwires"]) > 0 or len(serializable_zones) > 0)
+        for tw in state["new_tripwires"]:
+            rid, rname = next_roi_identity(roi_entries, kind="tripwire")
+            roi_entries.append({
+                "id": rid,
+                "name": rname,
+                "label": "TRIPWIRE",
+                "kind": "tripwire",
+                "points": [[int(p[0]), int(p[1])] for p in tw],
+                "ref_key": ref_key,
+            })
+
+        has_items = len(roi_entries) > 0
         new_status = 1 if has_items else 0
-
-        roi_dict = {
-            "tripwires": state["tripwires"],
-            "zones": serializable_zones
-        }
-        roi_json = json.dumps(roi_dict)
-        roi_save_val = roi_json if has_items else '""'
-
-        # Store xy, x1y1 for first tripwire (legacy DB coordinates support)
-        xy_val = '""'
-        x1y1_val = '""'
-        if len(state["tripwires"]) > 0 and len(state["tripwires"][0]) >= 2:
-            p1 = state["tripwires"][0][0]
-            p2 = state["tripwires"][0][1]
-            xy_val = f"({int(p1[0])}, {int(p1[1])})"
-            x1y1_val = f"({int(p2[0])}, {int(p2[1])})"
+        xy_val, x1y1_val, roi_save_val = serialize_roi_entries(roi_entries)
+        roi_dict = json.loads(roi_save_val) if has_items else {}
 
         # Upsert into camera_frame_coordinates strictly for currentCamera
-        existing = self.dbr.select(f"SELECT id FROM camera_frame_coordinates WHERE cameName = '{currentCamera}'")
-        if existing and len(existing) > 0:
-            update_sql = f"""
-                UPDATE camera_frame_coordinates
-                SET status = {new_status}, roi_data = '{roi_save_val}', xy = '{xy_val}', x1y1 = '{x1y1_val}'
-                WHERE cameName = '{currentCamera}';
-            """
+        if has_row:
+            self.dbr.insert(
+                "UPDATE camera_frame_coordinates SET status = %s, roi_data = %s, xy = %s, x1y1 = %s WHERE cameName = %s",
+                (new_status, roi_save_val, xy_val, x1y1_val, currentCamera),
+            )
         else:
-            update_sql = f"""
-                INSERT INTO camera_frame_coordinates (cameName, status, roi_data, xy, x1y1)
-                VALUES ('{currentCamera}', {new_status}, '{roi_save_val}', '{xy_val}', '{x1y1_val}');
-            """
-        self.dbr.execute(update_sql)
+            self.dbr.insert(
+                "INSERT INTO camera_frame_coordinates (cameName, status, roi_data, xy, x1y1) VALUES (%s, %s, %s, %s, %s)",
+                (currentCamera, new_status, roi_save_val, xy_val, x1y1_val),
+            )
 
-        # In-place update active running camera instance (if running in background)
-        if self.cameraConf is not None and hasattr(self.cameraConf, "camerDict"):
-            if currentCamera in self.cameraConf.camerDict:
-                cam_obj = self.cameraConf.camerDict[currentCamera]
-                cam_obj.MC_box = [roi_dict] if has_items else []
-                if xy_val != '""' and x1y1_val != '""':
-                    cam_obj.lineCoordinate = [state["tripwires"][0][0], state["tripwires"][0][1]]
-                else:
-                    cam_obj.lineCoordinate = None
-                if hasattr(cam_obj, "tracker"):
-                    if hasattr(cam_obj.tracker, "alerted_ids"):
-                        cam_obj.tracker.alerted_ids.clear()
-                    if hasattr(cam_obj.tracker, "alerted_tripwires"):
-                        cam_obj.tracker.alerted_tripwires.clear()
-                    if hasattr(cam_obj.tracker, "alerted_zones"):
-                        cam_obj.tracker.alerted_zones.clear()
+        # In-place update active running camera instance & anchor PTZ reference snapshot
+        if running_cam is not None:
+            if has_items:
+                running_cam.apply_multi_rois(roi_entries, frame=base_frame, ref_key=ref_key)
+            else:
+                running_cam.remove_roi_entry(None, [])
+        else:
+            tmp_tracker = MultiPTZROITracker(camera_name=currentCamera)
+            if has_items:
+                tmp_tracker.set_rois(roi_entries, frame_by_ref_key={ref_key: base_frame}, save_to_disk=True)
+            else:
+                tmp_tracker.delete_all_camera_refs_from_disk(roi_entries=existing_entries)
 
+        if self.cameraConf is not None:
             if hasattr(self.cameraConf, "camera_with_roi"):
                 self.cameraConf.camera_with_roi[currentCamera] = [roi_dict] if has_items else []
             if hasattr(self.cameraConf, "camera_with_coordinates"):
-                if xy_val != '""' and x1y1_val != '""':
+                tw_entries = [e for e in roi_entries if e.get("kind") == "tripwire"]
+                if tw_entries and len(tw_entries[0]["points"]) >= 2:
                     self.cameraConf.camera_with_coordinates[currentCamera] = [
-                        state["tripwires"][0][0], state["tripwires"][0][1]
+                        tw_entries[0]["points"][0], tw_entries[0]["points"][1]
                     ]
                 else:
                     self.cameraConf.camera_with_coordinates.pop(currentCamera, None)
+            if hasattr(self.cameraConf, "listOfLinedDrawnCamera"):
+                if has_items and currentCamera not in self.cameraConf.listOfLinedDrawnCamera:
+                    self.cameraConf.listOfLinedDrawnCamera.append(currentCamera)
+                elif not has_items and currentCamera in self.cameraConf.listOfLinedDrawnCamera:
+                    self.cameraConf.listOfLinedDrawnCamera.remove(currentCamera)
+            if hasattr(self.mainWidget, "clearLine"):
+                idx = self.mainWidget.clearLine.findText(currentCamera)
+                if has_items and idx == -1:
+                    self.mainWidget.clearLine.addItem(currentCamera)
+                elif not has_items and idx != -1:
+                    self.mainWidget.clearLine.removeItem(idx)
 
-        self.mainWidget.newCoordinate = True
+        self.mainWidget.newCoordinate = (running_cam is None)
 
-        print(f"Dynamic ROI saved for [{currentCamera}] in DB: status={new_status}, tripwires={len(state['tripwires'])}, zones={len(serializable_zones)}")
+        zone_cnt = sum(1 for e in roi_entries if e.get("kind") == "zone")
+        tw_cnt = sum(1 for e in roi_entries if e.get("kind") == "tripwire")
+        print(f"Dynamic PTZ ROI saved for [{currentCamera}] in DB: status={new_status}, tripwires={tw_cnt}, zones={zone_cnt}")
 
     def mouseDoubleClickEvent(self, event):
         event.accept()

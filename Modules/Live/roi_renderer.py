@@ -36,19 +36,24 @@ def parse_rois(MC_box, line_coordinate=None):
     zones = []
 
     def add_tripwire(pts):
+        if isinstance(pts, dict):
+            pts = pts.get("points", [])
         if isinstance(pts, (list, tuple)) and len(pts) >= 2:
             if all(isinstance(p, (list, tuple)) and len(p) >= 2 for p in pts):
                 tripwires.append([list(p[:2]) for p in pts])
 
-    def add_zone(pts, label="RESTRICTED AREA"):
+    def add_zone(pts, label="RESTRICTED AREA", roi_id=None):
         if isinstance(pts, (list, tuple)) and len(pts) >= 3:
             if all(isinstance(p, (list, tuple)) and len(p) >= 2 for p in pts):
                 clean_pts = [list(p[:2]) for p in pts]
-                zones.append({
+                z_dict = {
                     "label": label,
                     "points": np.array(clean_pts, dtype=np.int32),
                     "raw_points": clean_pts
-                })
+                }
+                if roi_id is not None:
+                    z_dict["id"] = roi_id
+                zones.append(z_dict)
 
     def process_item(item):
         if item is None:
@@ -60,7 +65,7 @@ def parse_rois(MC_box, line_coordinate=None):
             if "zones" in item and isinstance(item["zones"], (list, tuple)):
                 for z in item["zones"]:
                     if isinstance(z, dict):
-                        add_zone(z.get("points", []), z.get("label", "RESTRICTED AREA"))
+                        add_zone(z.get("points", []), z.get("label", "RESTRICTED AREA"), roi_id=z.get("id"))
                     elif isinstance(z, (list, tuple)):
                         add_zone(z, "RESTRICTED AREA")
             if "type" in item:
@@ -69,7 +74,7 @@ def parse_rois(MC_box, line_coordinate=None):
                 if itype in ("tripwire", "line"):
                     add_tripwire(pts)
                 elif itype in ("zone", "danger_zone", "restricted"):
-                    add_zone(pts, item.get("label", "RESTRICTED AREA"))
+                    add_zone(pts, item.get("label", "RESTRICTED AREA"), roi_id=item.get("id"))
         elif isinstance(item, (list, tuple)):
             if len(item) == 0:
                 return

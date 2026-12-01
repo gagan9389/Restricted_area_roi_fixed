@@ -25,6 +25,11 @@ from playsound import playsound
 import requests
 from gui.ConfCamera import *
 from Modules.Live.camera import *
+from Modules.Live.ptz_tracker import (
+    MultiPTZROITracker,
+    parse_roi_entries,
+    serialize_roi_entries,
+)
 from PyQt5.QtGui import QImage
 from Modules.Live.displayCameraList import *
 from Modules.Live.CountPopupDetatil import *
@@ -135,12 +140,13 @@ class SendEmail:
 
 
 class DeleteLineDialog(QDialog):
-    def __init__(self, camera_list, dbr=None):
+    def __init__(self, camera_list, dbr=None, camera_roi_map=None):
         super(DeleteLineDialog, self).__init__()
-        self.setWindowTitle("Remove ROI Line")
-        self.setFixedWidth(350)
+        self.setWindowTitle("Remove ROI Line / Zone")
+        self.setFixedWidth(380)
         self.camera_list = list(camera_list) if camera_list else []
         self.dbr = dbr
+        self.camera_roi_map = camera_roi_map or {}
 
         if not self.camera_list and self.dbr is not None:
             try:
@@ -178,10 +184,29 @@ class DeleteLineDialog(QDialog):
         if len(self.camera_list) > 0:
             self.camList.addItems(self.camera_list)
 
+        self.roiList = QComboBox()
+        self.camList.currentTextChanged.connect(self._populate_rois_for_camera)
+
         inner_form_layout.addRow("CAMERA NAME:", self.camList)
+        inner_form_layout.addRow("ROI ZONE:", self.roiList)
         main_layout.addLayout(inner_form_layout)
         main_layout.addLayout(self.button_layout)
         self.setLayout(main_layout)
+
+        if len(self.camera_list) == 1:
+            self.camList.setCurrentIndex(1)
+        else:
+            self._populate_rois_for_camera(self.camList.currentText())
+
+    def _populate_rois_for_camera(self, cam_name):
+        self.roiList.clear()
+        rois = self.camera_roi_map.get(cam_name, [])
+        if not rois:
+            self.roiList.addItem("ALL ROIs", None)
+            return
+        self.roiList.addItem(f"ALL ROIs ({len(rois)})", None)
+        for entry in rois:
+            self.roiList.addItem(entry.get("name", entry.get("id", "ROI")), entry.get("id"))
 
     def submit(self):
         if self.camList.currentText() == "SELECT CAMERA":
@@ -195,6 +220,9 @@ class DeleteLineDialog(QDialog):
     def getCameraName(self):
         camera_name = self.camList.currentText()
         return camera_name
+
+    def getSelectedRoiId(self):
+        return self.roiList.currentData()
 
 
 class DrawableLabel(QWidget):
@@ -470,44 +498,115 @@ class CameraMgr(QtWidgets.QWidget, Ui_AddCamera):
     def remove_rectangle_box(self):
         try:
             cameras_with_lines = list(self.listOfLinedDrawnCamera)
+            camera_roi_map = {}
             if self.dbr:
                 try:
-                    rows = self.dbr.select("SELECT cameName FROM camera_frame_coordinates WHERE status = 1")
+                    rows = self.dbr.select("SELECT cameName, xy, x1y1, roi_data FROM camera_frame_coordinates WHERE status = 1")
                     if rows:
                         for r in rows:
-                            if r and r[0] and r[0] not in cameras_with_lines:
-                                cameras_with_lines.append(r[0])
+                            if r and r[0]:
+                                cname = r[0]
+                                if cname not in cameras_with_lines:
+                                    cameras_with_lines.append(cname)
+                                camera_roi_map[cname] = parse_roi_entries(
+                                    xy_val=r[1] if len(r) > 1 else None,
+                                    x1y1_val=r[2] if len(r) > 2 else None,
+                                    roi_data_val=r[3] if len(r) > 3 else None,
+                                    camera_name=cname,
+                                )
                 except Exception as e:
                     print(f"Error checking camera frame coordinates: {e}")
+
+            for cname in cameras_with_lines:
+                if cname not in camera_roi_map:
+                    raw_roi = getattr(self, "camera_with_roi", {}).get(cname)
+                    raw_xy = self.camera_with_coordinates.get(cname)
+                    camera_roi_map[cname] = parse_roi_entries(
+                        xy_val=raw_xy[0] if raw_xy and len(raw_xy) >= 2 else None,
+                        x1y1_val=raw_xy[1] if raw_xy and len(raw_xy) >= 2 else None,
+                        roi_data_val=raw_roi,
+                        camera_name=cname,
+                    )
 
             if not cameras_with_lines:
                 QMessageBox.information(self, "Information", "No drawn lines or ROI boxes exist to remove.")
                 return
 
-            dialogOperation = DeleteLineDialog(cameras_with_lines, dbr=self.dbr)
+            dialogOperation = DeleteLineDialog(cameras_with_lines, dbr=self.dbr, camera_roi_map=camera_roi_map)
             if dialogOperation.exec_() == QDialog.Accepted:
                 camera_name = dialogOperation.getCameraName()
                 if not camera_name or camera_name == "SELECT CAMERA":
                     return
 
+                selected_roi_id = dialogOperation.getSelectedRoiId()
+                existing_entries = list(camera_roi_map.get(camera_name, []))
+                target_label = "ALL ROIs"
+                if selected_roi_id is not None:
+                    for e in existing_entries:
+                        if e.get("id") == selected_roi_id:
+                            target_label = e.get("name", selected_roi_id)
+                            break
+
                 close_dialog = QMessageBox()
                 close_dialog.setIcon(QMessageBox.Question)
                 close_dialog.setWindowTitle('Confirm Removal')
-                close_dialog.setText(f"Are you sure you want to remove the line/box from {camera_name}?")
+                close_dialog.setText(f"Are you sure you want to remove '{target_label}' from {camera_name}?")
                 close_dialog.setStandardButtons(QMessageBox.Ok | QMessageBox.Cancel)
                 result = close_dialog.exec_()
                 if result == QMessageBox.Ok:
-                    update_camera = f"""UPDATE camera_frame_coordinates SET status = 0, xy = '""', x1y1 = '""', roi_data = '""' WHERE cameName = '{camera_name}';"""
-                    self.dbr.execute(update_camera)
-                    if self.previousLinedCamera > 0:
-                        self.previousLinedCamera -= 1
-                    if camera_name in self.listOfLinedDrawnCamera:
-                        self.listOfLinedDrawnCamera.remove(camera_name)
-                    # Clear in running camera instance if active
-                    if camera_name in self.camerDict:
-                        self.camerDict[camera_name].lineCoordinate = None
-                        self.camerDict[camera_name].MC_box = []
-                    QMessageBox.information(self, "Success", f"ROI line/box removed successfully for {camera_name}.")
+                    remaining = (
+                        [e for e in existing_entries if e.get("id") != selected_roi_id]
+                        if selected_roi_id is not None
+                        else []
+                    )
+
+                    if not remaining:
+                        self.dbr.insert(
+                            "UPDATE camera_frame_coordinates SET status = 0, xy = %s, x1y1 = %s, roi_data = %s WHERE cameName = %s",
+                            ('""', '""', '""', camera_name),
+                        )
+                        if camera_name in self.camerDict:
+                            self.camerDict[camera_name].remove_roi_entry(None, [])
+                        else:
+                            MultiPTZROITracker(camera_name=camera_name).delete_all_camera_refs_from_disk(roi_entries=existing_entries)
+
+                        if self.previousLinedCamera > 0:
+                            self.previousLinedCamera -= 1
+                        if camera_name in self.listOfLinedDrawnCamera:
+                            self.listOfLinedDrawnCamera.remove(camera_name)
+                        if hasattr(self, "camera_with_roi") and camera_name in self.camera_with_roi:
+                            del self.camera_with_roi[camera_name]
+                        if camera_name in self.camera_with_coordinates:
+                            del self.camera_with_coordinates[camera_name]
+                        idx = self.mainWdgt.clearLine.findText(camera_name)
+                        if idx != -1:
+                            self.mainWdgt.clearLine.removeItem(idx)
+                        QMessageBox.information(self, "Success", f"All ROIs removed successfully for {camera_name}.")
+                    else:
+                        xy_str, x1y1_str, roi_json = serialize_roi_entries(remaining)
+                        self.dbr.insert(
+                            "UPDATE camera_frame_coordinates SET status = 1, xy = %s, x1y1 = %s, roi_data = %s WHERE cameName = %s",
+                            (xy_str, x1y1_str, roi_json, camera_name),
+                        )
+                        if hasattr(self, "camera_with_roi"):
+                            self.camera_with_roi[camera_name] = [json.loads(roi_json)]
+                        tw_rem = [e for e in remaining if e.get("kind") == "tripwire"]
+                        if tw_rem and len(tw_rem[0]["points"]) >= 2:
+                            self.camera_with_coordinates[camera_name] = [tw_rem[0]["points"][0], tw_rem[0]["points"][1]]
+                        else:
+                            self.camera_with_coordinates.pop(camera_name, None)
+
+                        if camera_name in self.camerDict:
+                            self.camerDict[camera_name].remove_roi_entry(selected_roi_id, remaining)
+                        else:
+                            tmp = MultiPTZROITracker(camera_name=camera_name)
+                            tmp.set_rois(existing_entries, save_to_disk=False)
+                            tmp.remove_roi(selected_roi_id, delete_orphan_ref=True)
+                        QMessageBox.information(
+                            self,
+                            "Success",
+                            f"Removed '{target_label}' from '{camera_name}'. Remaining ROIs: {len(remaining)}.",
+                        )
         except Exception as e:
             print(f"Error during remove_rectangle_box: {e}")
             QMessageBox.critical(self, "Error", f"Failed to remove ROI box: {e}")

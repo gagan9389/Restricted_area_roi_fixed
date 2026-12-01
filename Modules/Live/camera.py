@@ -4,6 +4,8 @@ import os
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "threads;1"
 
 import re
+import json
+import threading
 from collections import deque
 import numpy as np
 import cv2
@@ -15,6 +17,12 @@ from playsound import playsound
 from Modules.ObjectDetectionModel.ObjectDetection import *
 # from Modules.tracker import *
 from Modules.Live.tracker import *
+from Modules.Live.ptz_tracker import (
+    MultiPTZROITracker,
+    parse_roi_entries,
+    serialize_roi_entries,
+    build_mc_box_and_line_coord,
+)
 import requests
 
 
@@ -70,14 +78,15 @@ class Camera(QObject):
             self.lastBagCount = 0
             self.totalPersonCount = 0
             self.coordinatesOfFrames = []
+            self._roi_lock = threading.RLock()
 
             # If no box was provided, load this specific camera's own ROI from database
             if not self.MC_box and self.db is not None:
                 try:
-                    rows = self.db.select(f"SELECT roi_data, xy, x1y1 FROM camera_frame_coordinates WHERE cameName = '{self.cName}' AND status = 1")
+                    safe_cam = str(self.cName).replace("'", "''")
+                    rows = self.db.select(f"SELECT roi_data, xy, x1y1 FROM camera_frame_coordinates WHERE cameName = '{safe_cam}' AND status = 1")
                     if rows and len(rows) > 0 and rows[0][0] and str(rows[0][0]).strip() not in ('', '""', "''", "None"):
                         try:
-                            import json
                             self.MC_box = [json.loads(rows[0][0])]
                         except Exception:
                             self.MC_box = [ast.literal_eval(rows[0][0])]
@@ -88,8 +97,50 @@ class Camera(QObject):
                             self.lineCoordinate = [ast.literal_eval(xy_val), ast.literal_eval(x1y1_val)]
                 except Exception as e:
                     print(f"Error loading initial ROI for {self.cName}: {e}")
+
+            # Initialize multi-ROI ground-locked PTZ Tracker
+            min_inliers = self.configData.get_ptz_min_inliers() if hasattr(self.configData, "get_ptz_min_inliers") else 10
+            smooth_alpha = self.configData.get_ptz_smoothing_factor() if hasattr(self.configData, "get_ptz_smoothing_factor") else 0.75
+            self.ptz_tracker = MultiPTZROITracker(camera_name=self.cName, min_inliers=min_inliers, smooth_alpha=smooth_alpha)
+            self.is_ptz_camera = self._read_ptz_camera_flag()
+            self.roi_entries = self._parse_current_roi_entries()
+            self.current_visible_rois = []
+            self.ptz_out_of_view = False
+            if self.roi_entries and self.is_ptz_camera:
+                self.ptz_tracker.set_rois(self.roi_entries, save_to_disk=False)
         except Exception as e:
             print(f"Error in Camera __init__: {e}")
+
+    def _read_ptz_camera_flag(self):
+        """Determines whether PTZ ground-locked ROI tracking is active for this camera."""
+        ptz_enabled = self.configData.get_ptz_tracking_enabled() if hasattr(self.configData, "get_ptz_tracking_enabled") else False
+        if not ptz_enabled:
+            return False
+        ptz_cfg_path = os.path.join(os.getcwd(), "config", "ptz_cameras.json")
+        if os.path.exists(ptz_cfg_path):
+            try:
+                with open(ptz_cfg_path, "r") as f:
+                    cam_map = json.load(f)
+                if self.cName in cam_map:
+                    val = cam_map[self.cName]
+                    if isinstance(val, dict):
+                        return bool(val.get("is_ptz", True))
+                    return bool(val)
+            except Exception:
+                pass
+        return True
+
+    def _parse_current_roi_entries(self):
+        xy_arg = None
+        x1y1_arg = None
+        if isinstance(self.lineCoordinate, (list, tuple)) and len(self.lineCoordinate) >= 2:
+            xy_arg, x1y1_arg = self.lineCoordinate[0], self.lineCoordinate[1]
+        return parse_roi_entries(
+            xy_val=xy_arg,
+            x1y1_val=x1y1_arg,
+            roi_data_val=self.MC_box,
+            camera_name=self.cName,
+        )
 
     def verify_network_stream(self, link):
         """Attempts to receive a frame from given link"""
@@ -97,7 +148,8 @@ class Camera(QObject):
             if self.dataset.cap.isOpened():
                 return True
         try:
-            cap = cv2.VideoCapture(link)
+            p_cap = int(link) if (isinstance(link, int) or (isinstance(link, str) and str(link).isnumeric())) else link
+            cap = cv2.VideoCapture(p_cap)
             if not cap.isOpened():
                 return False
             cap.release()
@@ -148,154 +200,123 @@ class Camera(QObject):
         cv2.imwrite(temp_img_path, cropped_img, [cv2.IMWRITE_JPEG_QUALITY, 30])  # quality range: 0–100
 
     def load_network_stream(self):
-        # self.cameraCoordinate =
-        device, model, dataset, dt = self.FaceRecog.ExtractDeviceModelDataset(self.camUrl, self.myModel, self.coco_file)
-        self.device = device
-        self.model = model
-        self.dataset = dataset
-        self.dt = dt
-        test = True
-        if self.verify_network_stream(self.camUrl):
-            import datetime
-            start_time_chunk = datetime.datetime.now()
-            self.capture = None
+        try:
+            device, model, dataset, dt = self.FaceRecog.ExtractDeviceModelDataset(self.camUrl, self.myModel, self.coco_file)
+            self.device = device
+            self.model = model
+            self.dataset = dataset
+            self.dt = dt
+            if self.verify_network_stream(self.camUrl):
+                import datetime
+                start_time_chunk = datetime.datetime.now()
+                self.capture = None
 
-            time_chunk = int(self.chunkTimeToSaveImage)
-            self.online = True
-            frame_cnt = 1
+                time_chunk = int(self.chunkTimeToSaveImage)
+                self.online = True
+                frame_cnt = 1
 
-            static_time = datetime.datetime.now()
-            seconds = int(static_time.second)
-            self.found_bag["current_second"] = seconds
+                static_time = datetime.datetime.now()
+                seconds = int(static_time.second)
+                self.found_bag["current_second"] = seconds
 
-            coordinate_exists = True
-            if self.lineCoordinate:
+                coordinate_exists = True
+                if self.lineCoordinate:
+                    try:
+                        y, y1 = self.lineCoordinate[0][0], self.lineCoordinate[1][0]
+                        x, x1 = self.lineCoordinate[0][1], self.lineCoordinate[1][1]
+                    except Exception:
+                        pass
+
                 try:
-                    y, y1 = self.lineCoordinate[0][0], self.lineCoordinate[1][0]
-                    x, x1 = self.lineCoordinate[0][1], self.lineCoordinate[1][1]
-                except Exception:
-                    pass
+                    if coordinate_exists:
+                        check_list = [False]
+                        for path, im, im0s, vid_cap, s in self.dataset:
+                            if not self.online:
+                                break
+                            if self.mainWidgt.newCoordinate:
+                                current_camera = self.mainWidgt.camList.currentText()
+                                if current_camera == self.cName:
+                                    self._reload_coordinate_from_db()
+                                    self.mainWidgt.newCoordinate = False
 
-            try:
-                if coordinate_exists:
-                    check_list = [False]
-                    for path, im, im0s, vid_cap, s in self.dataset:
-                        if not self.online:
-                            break
-                        if self.mainWidgt.newCoordinate:
-                            current_camera = self.mainWidgt.camList.currentText()
-                            if current_camera == self.cName:
-                                try:
-                                    currentCamereaXY = self.db.select(
-                                        f"select xy, x1y1  from camera_frame_coordinates where cameName='{self.cName}'")
-                                    if currentCamereaXY and len(currentCamereaXY) > 0 and len(currentCamereaXY[0]) >= 2:
-                                        xy_val = currentCamereaXY[0][0]
-                                        x1y1_val = currentCamereaXY[0][1]
-                                        if xy_val and x1y1_val and str(xy_val).strip() not in ('', '""', "''") and str(x1y1_val).strip() not in ('', '""', "''"):
-                                            camera_with_coordinates = [ast.literal_eval(xy_val),
-                                                                       ast.literal_eval(x1y1_val)]
-                                            self.lineCoordinate = camera_with_coordinates
-                                        else:
-                                            self.lineCoordinate = None
-                                    else:
-                                        self.lineCoordinate = None
-                                except Exception as e:
-                                    print(f"Error parsing xy coordinates: {e}")
-                                    self.lineCoordinate = None
+                            frame_cnt += 1
+                            if self.online == False:
+                                break
+                            self.orgFrame = im0s
+                            ptz_enabled = self.configData.get_ptz_tracking_enabled() if hasattr(self.configData, "get_ptz_tracking_enabled") else False
+                            eff_mc_box, eff_line_coord, ptz_out_of_view = self._resolve_roi_for_frame(im0s, ptz_enabled)
+                            res_tuple = self.FaceRecog.getFinalLabelImage(
+                                self.model, self.model.names, self.dt, im, im0s,
+                                self.tracker, eff_line_coord, sum(check_list),
+                                self.object_list, self.threshold, self.truckThreshold,
+                                eff_mc_box, self.person_lmt_cnt,
+                                ptz_out_of_view=ptz_out_of_view,
+                            )
+                            final_image, objName, current_bag_count, current_coordinate = res_tuple[0], res_tuple[1], \
+                                res_tuple[2], res_tuple[3]
 
-                                try:
-                                    self.multiCoordinatesOfFrames = self.db.select(
-                                        f"select id, cameName, roi_data from camera_frame_coordinates where cameName='{self.cName}' and status=1")
-                                    if self.multiCoordinatesOfFrames and len(self.multiCoordinatesOfFrames) > 0 and len(self.multiCoordinatesOfFrames[0]) > 2:
-                                        roi_val = self.multiCoordinatesOfFrames[0][2]
-                                        if roi_val and str(roi_val).strip() not in ('', '""', "''", "None"):
-                                            try:
-                                                import json
-                                                self.MC_box = [json.loads(roi_val)]
-                                            except Exception:
-                                                self.MC_box = [ast.literal_eval(roi_val)]
-                                        else:
-                                            self.MC_box = []
-                                    else:
-                                        self.MC_box = []
-                                except Exception as e:
-                                    print(f"Error parsing roi_data for {self.cName}: {e}")
-                                    self.MC_box = []
+                            if current_coordinate and objName:
+                                self.totalPersonCount += 1
+                                self.gotRestrictedZonePicture(final_image)
+                                self.uniqueBagFrame.append(True)
 
-                                if hasattr(self, "tracker"):
-                                    if hasattr(self.tracker, "alerted_ids"):
-                                        self.tracker.alerted_ids.clear()
-                                    if hasattr(self.tracker, "alerted_tripwires"):
-                                        self.tracker.alerted_tripwires.clear()
-                                    if hasattr(self.tracker, "alerted_zones"):
-                                        self.tracker.alerted_zones.clear()
+                                # Collect intrusion alert details for popup alerts
+                                raw_alerts = res_tuple[4] if len(res_tuple) > 4 else getattr(self.tracker, "latest_intrusion_details", [])
+                                if not raw_alerts and objName:
+                                    raw_alerts = [{
+                                        "id": 0,
+                                        "class_name": objName.split()[0] if objName else "Object",
+                                        "title": f"{objName.split()[0] if objName else 'Object'} Detected",
+                                        "conf": 0.92,
+                                        "zone": "Restricted Area",
+                                        "crop": None,
+                                        "time": datetime.now().strftime("%H:%M:%S")
+                                    }]
+                                for a in raw_alerts:
+                                    a_item = dict(a)
+                                    a_item["camera_name"] = self.cName
+                                    self.pending_alerts.append(a_item)
+                            else:
+                                self.uniqueBagFrame.append(False)
+                            self.deque.append(final_image)
 
-                                self.mainWidgt.newCoordinate = False
+                            self.dequeLabelAllFrame.append(final_image)
+                            self.objName.append(objName)
+                            self.progress.emit()
+                    else:
+                        for path, im, im0s, vid_cap, s in self.dataset:
+                            if not self.online:
+                                break
+                            frame_cnt += 1
+                            if frame_cnt % 10 != 0:  # frame skip setting
+                                continue
+                            self.orgFrame = im0s
 
-                        frame_cnt += 1
-                        if self.online == False:
-                            break
-                        self.orgFrame = im0s
-                        res_tuple = self.FaceRecog.getFinalLabelImage(self.model, self.model.names, self.dt, im, im0s,
-                                                                      self.tracker, self.lineCoordinate, sum(check_list),
-                                                                      self.object_list, self.threshold, self.truckThreshold,self.MC_box, self.person_lmt_cnt)
-                        final_image, objName, current_bag_count, current_coordinate = res_tuple[0], res_tuple[1], \
-                            res_tuple[2], res_tuple[3]
+                            final_image = self.FaceRecog.getFinalLabelImage(self.model, self.model.names, self.dt, im, im0s,
+                                                                            self.tracker, self.lineCoordinate, 0,
+                                                                            self.object_list, self.threshold, self.truckThreshold)
+                            final_image, objName, current_bag_count, current_coordinate = final_image[0], final_image[1], \
+                                final_image[2], final_image[3]
 
-                        if current_coordinate and objName:
-                            self.totalPersonCount += 1
-                            self.gotRestrictedZonePicture(final_image)
-                            self.uniqueBagFrame.append(True)
-
-                            # Collect intrusion alert details for popup alerts
-                            raw_alerts = res_tuple[4] if len(res_tuple) > 4 else getattr(self.tracker, "latest_intrusion_details", [])
-                            if not raw_alerts and objName:
-                                raw_alerts = [{
-                                    "id": 0,
-                                    "class_name": objName.split()[0] if objName else "Object",
-                                    "title": f"{objName.split()[0] if objName else 'Object'} Detected",
-                                    "conf": 0.92,
-                                    "zone": "Restricted Area",
-                                    "crop": None,
-                                    "time": datetime.now().strftime("%H:%M:%S")
-                                }]
-                            for a in raw_alerts:
-                                a_item = dict(a)
-                                a_item["camera_name"] = self.cName
-                                self.pending_alerts.append(a_item)
-                        else:
                             self.uniqueBagFrame.append(False)
-                        self.deque.append(final_image)
+                            self.deque.append(final_image)
 
-                        self.dequeLabelAllFrame.append(final_image)
-                        self.objName.append(objName)
-                        self.progress.emit()
-                else:
-                    for path, im, im0s, vid_cap, s in self.dataset:
-                        if not self.online:
-                            break
-                        frame_cnt += 1
-                        if frame_cnt % 10 != 0:  # frame skip setting
-                            continue
-                        self.orgFrame = im0s
-
-                        final_image = self.FaceRecog.getFinalLabelImage(self.model, self.model.names, self.dt, im, im0s,
-                                                                        self.tracker, self.lineCoordinate, 0,
-                                                                        self.object_list, self.threshold, self.truckThreshold)
-                        final_image, objName, current_bag_count, current_coordinate = final_image[0], final_image[1], \
-                            final_image[2], final_image[3]
-
-                        self.uniqueBagFrame.append(False)
-                        self.deque.append(final_image)
-
-                        self.dequeLabelAllFrame.append(final_image)
-                        self.objName.append(objName)
-                        self.progress.emit()
-            except Exception as e:
-                print(f"[Camera {self.cName}] Stream ended or stopped: {e}")
-            finally:
+                            self.dequeLabelAllFrame.append(final_image)
+                            self.objName.append(objName)
+                            self.progress.emit()
+                except Exception as e:
+                    print(f"[Camera {self.cName}] Stream ended or stopped: {e}")
+                finally:
+                    self.online = False
+                    self.finished.emit()
+            else:
+                print(f"[Camera {self.cName}] Network stream verification failed: {self.camUrl}")
                 self.online = False
                 self.finished.emit()
+        except Exception as e:
+            print(f"[Camera {self.cName}] Error in load_network_stream: {e}")
+            self.online = False
+            self.finished.emit()
 
     def stop(self):
         """Safely stops camera processing and releases all buffers and capture handles."""
@@ -314,28 +335,207 @@ class Camera(QObject):
         import gc
         gc.collect()
 
-    def update_roi(self, roi_data):
-        """Update this camera's ROI immediately in-memory."""
-        if roi_data and str(roi_data).strip() not in ('', '""', "''", "None"):
-            if isinstance(roi_data, dict):
-                self.MC_box = [roi_data]
-            elif isinstance(roi_data, list):
-                self.MC_box = roi_data
-            else:
-                try:
-                    import json
-                    self.MC_box = [json.loads(roi_data)]
-                except Exception:
-                    self.MC_box = [ast.literal_eval(roi_data)]
-        else:
-            self.MC_box = []
-        if hasattr(self, "tracker"):
+    def _clear_tracker_alerts(self):
+        if hasattr(self, "tracker") and self.tracker is not None:
             if hasattr(self.tracker, "alerted_ids"):
                 self.tracker.alerted_ids.clear()
             if hasattr(self.tracker, "alerted_tripwires"):
                 self.tracker.alerted_tripwires.clear()
             if hasattr(self.tracker, "alerted_zones"):
                 self.tracker.alerted_zones.clear()
+
+    def _reload_coordinate_from_db(self):
+        """Reloads active ROI coordinates from camera_frame_coordinates and updates PTZ tracker."""
+        with self._roi_lock:
+            safe_cam = str(self.cName).replace("'", "''")
+            try:
+                rows = self.db.select(
+                    f"SELECT xy, x1y1, roi_data FROM camera_frame_coordinates WHERE cameName='{safe_cam}' AND status=1"
+                )
+            except Exception as e:
+                print(f"Error reloading coordinates for {self.cName}: {e}")
+                rows = []
+
+            if rows:
+                row = rows[0]
+                xy_val = row[0] if len(row) > 0 else None
+                x1y1_val = row[1] if len(row) > 1 else None
+                roi_val = row[2] if len(row) > 2 else None
+
+                if xy_val and x1y1_val and str(xy_val).strip() not in ('', '""', "''") and str(x1y1_val).strip() not in ('', '""', "''"):
+                    try:
+                        self.lineCoordinate = [ast.literal_eval(xy_val), ast.literal_eval(x1y1_val)]
+                    except Exception:
+                        self.lineCoordinate = None
+                else:
+                    self.lineCoordinate = None
+
+                if roi_val and str(roi_val).strip() not in ('', '""', "''", "None"):
+                    try:
+                        self.MC_box = [json.loads(roi_val)]
+                    except Exception:
+                        try:
+                            self.MC_box = [ast.literal_eval(roi_val)]
+                        except Exception:
+                            self.MC_box = []
+                else:
+                    self.MC_box = []
+            else:
+                self.lineCoordinate = None
+                self.MC_box = []
+
+            self.roi_entries = self._parse_current_roi_entries()
+            self._clear_tracker_alerts()
+
+            if not self.roi_entries:
+                self.current_visible_rois = []
+                self.ptz_out_of_view = False
+                if hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                    self.ptz_tracker.reset()
+            elif self.is_ptz_camera and hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                self.ptz_tracker.set_rois(self.roi_entries, save_to_disk=False)
+
+    def _resolve_roi_for_frame(self, raw_frame, ptz_enabled):
+        """
+        Resolves active ground-locked PTZ ROIs (or static fallback) for raw_frame.
+        Returns (effective_MC_box, effective_line_coordinate, ptz_out_of_view).
+        """
+        with self._roi_lock:
+            if not self.roi_entries:
+                self.current_visible_rois = []
+                self.ptz_out_of_view = False
+                return self.MC_box, self.lineCoordinate, False
+
+            if ptz_enabled and self.is_ptz_camera and hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                if self.ptz_tracker.has_unanchored_rois():
+                    self.ptz_tracker.set_rois(self.roi_entries, save_to_disk=False)
+                    self.ptz_tracker.ensure_unanchored_with_frame(raw_frame)
+
+                if self.ptz_tracker.is_active():
+                    visible_rois = self.ptz_tracker.track(raw_frame)
+                    self.current_visible_rois = visible_rois
+                    self.ptz_out_of_view = (len(visible_rois) == 0)
+                    if self.ptz_out_of_view:
+                        return [], None, True
+                    eff_mc, eff_line = build_mc_box_and_line_coord(visible_rois)
+                    return eff_mc, eff_line, False
+
+            # Static fallback when PTZ tracking is disabled or scene has insufficient features yet
+            static_rois = []
+            for entry in self.roi_entries:
+                try:
+                    pts = np.asarray(entry["points"], dtype=np.int32).reshape(-1, 2)
+                    if (entry.get("kind") == "tripwire" and len(pts) >= 2) or len(pts) >= 3:
+                        static_rois.append({
+                            "id": entry.get("id"),
+                            "name": entry.get("name"),
+                            "label": entry.get("label", "RESTRICTED AREA"),
+                            "kind": entry.get("kind", "zone"),
+                            "poly": pts,
+                        })
+                except Exception:
+                    pass
+            self.current_visible_rois = static_rois
+            self.ptz_out_of_view = False
+            return self.MC_box, self.lineCoordinate, False
+
+    def apply_multi_rois(self, roi_entries, frame=None, ref_key=None):
+        """Applies updated multi-ROI list and anchors new ref_key snapshot in real time."""
+        with self._roi_lock:
+            self.roi_entries = list(roi_entries or [])
+            if self.roi_entries:
+                xy_str, x1y1_str, roi_json = serialize_roi_entries(self.roi_entries)
+                self.MC_box = [json.loads(roi_json)] if roi_json not in ('""', "") else []
+                tws = [e["points"] for e in self.roi_entries if e.get("kind") == "tripwire" and len(e.get("points", [])) >= 2]
+                self.lineCoordinate = [tws[0][0], tws[0][1]] if tws else None
+            else:
+                self.MC_box = []
+                self.lineCoordinate = None
+
+            self._clear_tracker_alerts()
+            self.is_ptz_camera = self._read_ptz_camera_flag()
+
+            if self.is_ptz_camera and hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                frame_map = {ref_key: frame} if (frame is not None and ref_key) else None
+                ok = self.ptz_tracker.set_rois(self.roi_entries, frame_by_ref_key=frame_map, save_to_disk=True)
+                self.ptz_out_of_view = False
+                self.current_visible_rois = self.ptz_tracker.get_visible_rois_snapshot()
+                return ok
+            elif hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                self.ptz_tracker.reset(delete_from_disk=True, roi_entries=self.roi_entries)
+                self.current_visible_rois = []
+                self.ptz_out_of_view = False
+            return False
+
+    def remove_roi_entry(self, roi_id, remaining_entries):
+        """Removes a single ROI by ID or clears all if remaining_entries is empty."""
+        with self._roi_lock:
+            self.roi_entries = list(remaining_entries or [])
+            if self.roi_entries:
+                _, _, roi_json = serialize_roi_entries(self.roi_entries)
+                self.MC_box = [json.loads(roi_json)] if roi_json not in ('""', "") else []
+                tws = [e["points"] for e in self.roi_entries if e.get("kind") == "tripwire" and len(e.get("points", [])) >= 2]
+                self.lineCoordinate = [tws[0][0], tws[0][1]] if tws else None
+            else:
+                self.MC_box = []
+                self.lineCoordinate = None
+
+            self._clear_tracker_alerts()
+            if hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                if not self.roi_entries:
+                    self.ptz_tracker.reset(delete_from_disk=True)
+                    self.current_visible_rois = []
+                    self.ptz_out_of_view = False
+                else:
+                    self.ptz_tracker.remove_roi(roi_id, delete_orphan_ref=True)
+                    self.current_visible_rois = self.ptz_tracker.get_visible_rois_snapshot()
+
+    def get_visible_rois(self):
+        """Returns currently visible ROI polygons/tripwires for visual setup guides."""
+        with self._roi_lock:
+            if self.is_ptz_camera and hasattr(self, "ptz_tracker") and self.ptz_tracker is not None and self.ptz_tracker.is_active():
+                return self.ptz_tracker.get_visible_rois_snapshot()
+            if self.current_visible_rois:
+                return list(self.current_visible_rois)
+            res = []
+            for entry in (self.roi_entries or []):
+                try:
+                    pts = np.asarray(entry["points"], dtype=np.int32).reshape(-1, 2)
+                    res.append({
+                        "id": entry.get("id"),
+                        "name": entry.get("name"),
+                        "label": entry.get("label", "RESTRICTED AREA"),
+                        "kind": entry.get("kind", "zone"),
+                        "poly": pts,
+                    })
+                except Exception:
+                    pass
+            return res
+
+    def update_roi(self, roi_data):
+        """Update this camera's ROI immediately in-memory."""
+        with self._roi_lock:
+            if roi_data and str(roi_data).strip() not in ('', '""', "''", "None"):
+                if isinstance(roi_data, dict):
+                    self.MC_box = [roi_data]
+                elif isinstance(roi_data, list):
+                    self.MC_box = roi_data
+                else:
+                    try:
+                        self.MC_box = [json.loads(roi_data)]
+                    except Exception:
+                        self.MC_box = [ast.literal_eval(roi_data)]
+            else:
+                self.MC_box = []
+
+            self.roi_entries = self._parse_current_roi_entries()
+            self._clear_tracker_alerts()
+            if not self.roi_entries and hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                self.ptz_tracker.reset(delete_from_disk=True)
+                self.current_visible_rois = []
+                self.ptz_out_of_view = False
+            elif self.is_ptz_camera and hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                self.ptz_tracker.set_rois(self.roi_entries, save_to_disk=False)
 
     @pyqtSlot(np.ndarray)
     def get_frame(self):
@@ -411,7 +611,17 @@ class Camera(QObject):
             self.alertStartTime = self.configData.get_alert_start_time()
             self.alertEndTime = self.configData.get_alert_end_time()
             self.wholeDayAlert = self.configData.get_whole_day_alert().capitalize()
-            print(f"Camera [{self.cName}] updated in-place: threshold={self.threshold}, truck_thrs={self.truckThreshold}")
+            with self._roi_lock:
+                self.is_ptz_camera = self._read_ptz_camera_flag()
+                if hasattr(self, "ptz_tracker") and self.ptz_tracker is not None:
+                    min_inliers = self.configData.get_ptz_min_inliers() if hasattr(self.configData, "get_ptz_min_inliers") else 10
+                    smooth_alpha = self.configData.get_ptz_smoothing_factor() if hasattr(self.configData, "get_ptz_smoothing_factor") else 0.75
+                    self.ptz_tracker.update_params(min_inliers=min_inliers, smooth_alpha=smooth_alpha)
+                    if self.is_ptz_camera and self.roi_entries and not self.ptz_tracker.is_active():
+                        self.ptz_tracker.set_rois(self.roi_entries, save_to_disk=False)
+                    elif not self.is_ptz_camera:
+                        self.ptz_out_of_view = False
+            print(f"Camera [{self.cName}] updated in-place: threshold={self.threshold}, truck_thrs={self.truckThreshold}, ptz={self.is_ptz_camera}")
         except Exception as e:
             print(f"Error updating config in-place for camera [{self.cName}]: {e}")
 

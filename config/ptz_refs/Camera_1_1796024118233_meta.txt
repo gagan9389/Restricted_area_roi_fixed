@@ -1,0 +1,1 @@
+[{"id": "zone_2", "name": "Zone 2 (RESTRICTED AREA)", "label": "RESTRICTED AREA", "kind": "zone", "points": [[259, 468], [255, 582], [1163, 622], [1174, 433], [1172, 431]]}]

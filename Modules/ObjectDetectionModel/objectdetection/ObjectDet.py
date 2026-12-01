@@ -210,7 +210,8 @@ TARGET_INTRUSION_CLASSES = HUMAN_CLASSES | ANIMAL_CLASSES
 def extract_faces(model, names, dt, im, im0s, tracker,
                   line_coordinate=None, bag_got=0,
                   object_list=None, thres_h=0.1,
-                  truck_thres=0.85, MC_box=None, person_lmt_cnt=0):
+                  truck_thres=0.85, MC_box=None, person_lmt_cnt=0,
+                  ptz_out_of_view=False):
 
     global org_frame
     global roi_person_ids
@@ -304,8 +305,16 @@ def extract_faces(model, names, dt, im, im0s, tracker,
     if not active_target_classes:
         active_target_classes = set(TARGET_INTRUSION_CLASSES)
 
-    # Parse both Virtual Tripwires and Restricted Danger Zones
-    tripwires, zones = parse_rois(MC_box, line_coordinate)
+    # Parse both Virtual Tripwires and Restricted Danger Zones (skip when PTZ target is out of view)
+    tripwire_ids = []
+    if ptz_out_of_view:
+        tripwires, zones = [], []
+    else:
+        tripwires, zones = parse_rois(MC_box, line_coordinate)
+        if isinstance(MC_box, list):
+            for mc_item in MC_box:
+                if isinstance(mc_item, dict) and isinstance(mc_item.get("tripwire_ids"), list):
+                    tripwire_ids.extend(mc_item["tripwire_ids"])
 
     for i, det in enumerate(pred):
         im0 = im0s.copy()
@@ -337,7 +346,8 @@ def extract_faces(model, names, dt, im, im0s, tracker,
                     detected_boxes.append(bbox)
 
         # -------------------- Multi-Object Tracking --------------------
-        tracked_objects = tracker.update(detected_boxes)
+        has_active_roi = (not ptz_out_of_view) and (len(tripwires) > 0 or len(zones) > 0)
+        tracked_objects = tracker.update(detected_boxes if has_active_roi else [])
 
         new_intrusions = []
         new_intrusions_details = []
@@ -357,23 +367,27 @@ def extract_faces(model, names, dt, im, im0s, tracker,
             prev_center = getattr(tracker, "previous_centers", {}).get(obj_id, current_center)
             rect = (int(x3), int(y3), int(x4 - x3), int(y4 - y3))
 
-            # Crop detected target for alert card thumbnail with context padding
-            crop_target = None
-            h_f, w_f = im0s.shape[:2]
-            pad_y = max(8, int((y4 - y3) * 0.15))
-            pad_x = max(8, int((x4 - x3) * 0.15))
-            cy1, cy2 = max(0, int(y3 - pad_y)), min(h_f, int(y4 + pad_y))
-            cx1, cx2 = max(0, int(x3 - pad_x)), min(w_f, int(x4 + pad_x))
-            if cy2 > cy1 and cx2 > cx1:
-                crop_target = im0s[cy1:cy2, cx1:cx2].copy()
-
             # Deduplication check: if this object ID has already been detected and alerted,
             # it should not trigger another alert. Each object is detected and alerted ONLY ONE TIME.
             already_alerted = hasattr(tracker, "alerted_ids") and (obj_id in tracker.alerted_ids)
+            in_roi = False
+            crop_target = None
+
+            def _get_crop():
+                nonlocal crop_target
+                if crop_target is None:
+                    h_f, w_f = im0s.shape[:2]
+                    pad_y = max(8, int((y4 - y3) * 0.15))
+                    pad_x = max(8, int((x4 - x3) * 0.15))
+                    cy1, cy2 = max(0, int(y3 - pad_y)), min(h_f, int(y4 + pad_y))
+                    cx1, cx2 = max(0, int(x3 - pad_x)), min(w_f, int(x4 + pad_x))
+                    if cy2 > cy1 and cx2 > cx1:
+                        crop_target = im0s[cy1:cy2, cx1:cx2].copy()
+                return crop_target
 
             # 1. Virtual Tripwire crossing & touch detection
-            for tw in tripwires:
-                tw_key = tuple(tuple(p) for p in tw)
+            for tw_idx, tw in enumerate(tripwires):
+                tw_key = tripwire_ids[tw_idx] if tw_idx < len(tripwire_ids) else tuple(tuple(p) for p in tw)
                 for seg_i in range(len(tw) - 1):
                     p1 = tuple(tw[seg_i])
                     p2 = tuple(tw[seg_i + 1])
@@ -384,6 +398,7 @@ def extract_faces(model, names, dt, im, im0s, tracker,
                     crosses = intersect(prev_center, current_center, p1, p2)
 
                     if intersects or crosses:
+                        in_roi = True
                         alerted_tw_set = getattr(tracker, "alerted_tripwires", None)
                         if alerted_tw_set is None:
                             tracker.alerted_tripwires = set()
@@ -408,14 +423,14 @@ def extract_faces(model, names, dt, im, im0s, tracker,
                                 "title": f"{cls_name.capitalize()} Detected",
                                 "conf": float(conf),
                                 "zone": "Restricted Area",
-                                "crop": crop_target,
+                                "crop": _get_crop(),
                                 "time": datetime.now().strftime("%H:%M:%S")
                             })
                             already_alerted = True
                             break
 
             # 2. Restricted Danger Zone intrusion & touch detection
-            if not already_alerted:
+            if zones:
                 bbox_pts = [
                     (cx, cy),
                     (cx, feet_y),
@@ -427,7 +442,7 @@ def extract_faces(model, names, dt, im, im0s, tracker,
                 for zone in zones:
                     zone_pts = zone["points"]
                     zone_label = zone.get("label", "RESTRICTED AREA")
-                    z_key = (zone_label, tuple(tuple(p) for p in zone["raw_points"]))
+                    z_key = zone["id"] if zone.get("id") else (zone_label, tuple(tuple(p) for p in zone["raw_points"]))
 
                     # Robust touch check: edge intersection, trajectory crossing, key points inside, or vertices inside bbox
                     touches_zone = check_object_touches_zone(
@@ -435,6 +450,7 @@ def extract_faces(model, names, dt, im, im0s, tracker,
                     )
 
                     if touches_zone:
+                        in_roi = True
                         alerted_zone_set = getattr(tracker, "alerted_zones", None)
                         if alerted_zone_set is None:
                             tracker.alerted_zones = set()
@@ -453,65 +469,80 @@ def extract_faces(model, names, dt, im, im0s, tracker,
                                 "title": f"{cls_name.capitalize()} Detected",
                                 "conf": float(conf),
                                 "zone": zone.get("label", "Restricted Area").title(),
-                                "crop": crop_target,
+                                "crop": _get_crop(),
                                 "time": datetime.now().strftime("%H:%M:%S")
                             })
                             already_alerted = True
                             break
+                        if already_alerted:
+                            break
 
-            # Draw bounding box matching reference styling
-            lower_cls = str(cls_name).lower()
-            if lower_cls in HUMAN_CLASSES:
-                annotator.lw = 1
-                annotator.tf = 1
-                annotator.sf = 0.40
-                label = f"human {conf:.2f}"
-                box_color = (255, 140, 0)  # Bright cyan/blue
-                annotator.box_label([x3, y3, x4, y4], label, color=box_color)
-            elif lower_cls in ANIMAL_CLASSES:
-                annotator.lw = 1
-                annotator.tf = 1
-                annotator.sf = float(parameters_dict.get("font_scale", 0.35))
-                label = f"animal {conf:.2f}"
-                box_color = (0, 0, 255)  # Crisp red
-                annotator.box_label([x3, y3, x4, y4], label, color=box_color)
-            else:
-                annotator.lw = 1
-                annotator.tf = 1
-                annotator.sf = float(parameters_dict.get("font_scale", 0.35))
-                annotator.box_label([x3, y3, x4, y4], f"{cls_name} {conf:.2f}", color=(0, 255, 0))
+            # Draw bounding box ONLY when the object is inside/touching an active ROI
+            if in_roi:
+                lower_cls = str(cls_name).lower()
+                if lower_cls in HUMAN_CLASSES:
+                    annotator.lw = 1
+                    annotator.tf = 1
+                    annotator.sf = 0.40
+                    label = f"human {conf:.2f}"
+                    box_color = (255, 140, 0)  # Bright cyan/blue
+                    annotator.box_label([x3, y3, x4, y4], label, color=box_color)
+                elif lower_cls in ANIMAL_CLASSES:
+                    annotator.lw = 1
+                    annotator.tf = 1
+                    annotator.sf = float(parameters_dict.get("font_scale", 0.35))
+                    label = f"animal {conf:.2f}"
+                    box_color = (0, 0, 255)  # Crisp red
+                    annotator.box_label([x3, y3, x4, y4], label, color=box_color)
+                else:
+                    annotator.lw = 1
+                    annotator.tf = 1
+                    annotator.sf = float(parameters_dict.get("font_scale", 0.35))
+                    annotator.box_label([x3, y3, x4, y4], f"{cls_name} {conf:.2f}", color=(0, 255, 0))
 
         # -------------------- Render Attractive ROIs --------------------
-        # 1. Render all Restricted Danger Zones (fill & borders behind lines)
-        for zone in zones:
-            z_key = (zone.get("label", "RESTRICTED AREA"), tuple(tuple(p) for p in zone["raw_points"]))
-            is_z_alert = c_alert_frames_zones.get(z_key, 0) > 0
-            z_count = c_roi_zone_intrusions.get(z_key, 0)
-            draw_restricted_danger_zone(
+        if ptz_out_of_view:
+            cv2.putText(
                 im0,
-                zone["points"],
-                label=zone.get("label", "RESTRICTED AREA"),
-                is_alert=is_z_alert,
-                alert_count=z_count
+                "PTZ ROI: Target Out of View",
+                (25, 45),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.8,
+                (0, 165, 255),
+                2,
+                cv2.LINE_AA
             )
-            if is_z_alert:
-                c_alert_frames_zones[z_key] -= 1
+        else:
+            # 1. Render all Restricted Danger Zones (fill & borders behind lines)
+            for zone in zones:
+                z_key = zone["id"] if zone.get("id") else (zone.get("label", "RESTRICTED AREA"), tuple(tuple(p) for p in zone["raw_points"]))
+                is_z_alert = c_alert_frames_zones.get(z_key, 0) > 0
+                z_count = c_roi_zone_intrusions.get(z_key, 0)
+                draw_restricted_danger_zone(
+                    im0,
+                    zone["points"],
+                    label=zone.get("label", "RESTRICTED AREA"),
+                    is_alert=is_z_alert,
+                    alert_count=z_count
+                )
+                if is_z_alert:
+                    c_alert_frames_zones[z_key] -= 1
 
-        # 2. Render all Virtual Tripwires
-        for tw in tripwires:
-            tw_key = tuple(tuple(p) for p in tw)
-            is_tw_alert = c_alert_frames_tripwires.get(tw_key, 0) > 0
-            tw_count = c_roi_tripwire_crossings.get(tw_key, 0)
-            tw_dir = c_cross_direction.get(tw_key, "")
-            draw_virtual_tripwire(
-                im0,
-                tw,
-                is_alert=is_tw_alert,
-                direction=tw_dir,
-                crossings=tw_count
-            )
-            if is_tw_alert:
-                c_alert_frames_tripwires[tw_key] -= 1
+            # 2. Render all Virtual Tripwires
+            for tw_idx, tw in enumerate(tripwires):
+                tw_key = tripwire_ids[tw_idx] if tw_idx < len(tripwire_ids) else tuple(tuple(p) for p in tw)
+                is_tw_alert = c_alert_frames_tripwires.get(tw_key, 0) > 0
+                tw_count = c_roi_tripwire_crossings.get(tw_key, 0)
+                tw_dir = c_cross_direction.get(tw_key, "")
+                draw_virtual_tripwire(
+                    im0,
+                    tw,
+                    is_alert=is_tw_alert,
+                    direction=tw_dir,
+                    crossings=tw_count
+                )
+                if is_tw_alert:
+                    c_alert_frames_tripwires[tw_key] -= 1
 
         org_frame = im0
 

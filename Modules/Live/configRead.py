@@ -61,6 +61,11 @@ DEFAULT_CONFIG = {
     "PERSON_CONFIGRATION": {
         "PERSON_LIMIT": "0",
     },
+    "PTZ_TRACKING": {
+        "ENABLE_PTZ_ROI_TRACKING": "True",
+        "MIN_INLIERS": "10",
+        "SMOOTHING_FACTOR": "0.75",
+    },
 }
 
 
@@ -211,6 +216,18 @@ class ConfigData(QObject):
                 mp = str(new_dict["MODEL"]["MODEL_PATH"]).strip()
                 if not mp:
                     return False, "MODEL_PATH cannot be empty"
+
+            # Check PTZ Tracking parameters
+            if "PTZ_TRACKING" in new_dict:
+                ptz_sec = new_dict["PTZ_TRACKING"]
+                if "MIN_INLIERS" in ptz_sec:
+                    mi = int(ptz_sec["MIN_INLIERS"])
+                    if mi < 6:
+                        return False, f"MIN_INLIERS must be >= 6, got {mi}"
+                if "SMOOTHING_FACTOR" in ptz_sec:
+                    sf = float(ptz_sec["SMOOTHING_FACTOR"])
+                    if not (0.1 <= sf <= 1.0):
+                        return False, f"SMOOTHING_FACTOR must be between 0.1 and 1.0, got {sf}"
 
             return True, ""
         except Exception as e:
@@ -365,6 +382,10 @@ class ConfigData(QObject):
         self.wholeDayAlert = c.get("ALERT_24_HOUR", {}).get("DAY_NAME", DEFAULT_CONFIG["ALERT_24_HOUR"]["DAY_NAME"])
         self.truckThreshold = c.get("TRUCK_THRESHOLD", {}).get("TRUCK_THRS", DEFAULT_CONFIG["TRUCK_THRESHOLD"]["TRUCK_THRS"])
         self.person_limit_count = c.get("PERSON_CONFIGRATION", {}).get("PERSON_LIMIT", DEFAULT_CONFIG["PERSON_CONFIGRATION"]["PERSON_LIMIT"])
+        ptz_cfg = c.get("PTZ_TRACKING", {})
+        self.enable_ptz_tracking = str(ptz_cfg.get("ENABLE_PTZ_ROI_TRACKING", DEFAULT_CONFIG["PTZ_TRACKING"]["ENABLE_PTZ_ROI_TRACKING"])).strip().lower() in ("true", "1", "yes")
+        self.ptz_min_inliers = ptz_cfg.get("MIN_INLIERS", DEFAULT_CONFIG["PTZ_TRACKING"]["MIN_INLIERS"])
+        self.ptz_smoothing_factor = ptz_cfg.get("SMOOTHING_FACTOR", DEFAULT_CONFIG["PTZ_TRACKING"]["SMOOTHING_FACTOR"])
 
     def register_listener(self, callback):
         if callback not in self._listeners:
@@ -454,6 +475,22 @@ class ConfigData(QObject):
 
     def get_person_limit_count(self):
         return self.person_limit_count
+
+    def get_ptz_tracking_enabled(self):
+        return bool(getattr(self, "enable_ptz_tracking", True))
+
+    def get_ptz_min_inliers(self):
+        try:
+            return max(6, int(getattr(self, "ptz_min_inliers", 10)))
+        except Exception:
+            return 10
+
+    def get_ptz_smoothing_factor(self):
+        try:
+            val = float(getattr(self, "ptz_smoothing_factor", 0.75))
+            return max(0.1, min(1.0, val))
+        except Exception:
+            return 0.75
 
     def get_raw_config(self):
         return dict(self._config_dict)
